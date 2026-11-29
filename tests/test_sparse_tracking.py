@@ -3441,27 +3441,14 @@ def test_shuffled_index_views_skip_windows_with_nothing_to_break():
     ) is None
 
 
-def _optimizer_model(freeze, late_global_blocks=None):
+def _optimizer_model(freeze):
     from test_time_indexing import _GlobalAttnTinyArc
 
-    return _GlobalAttnTinyArc(
-        freeze=freeze,
-        late_global_blocks=late_global_blocks,
-    )
+    return _GlobalAttnTinyArc(freeze=freeze)
 
 
-_ENCODER_FREEZE_MODES = (
-    ("temporal_tracking_global_attention", None),
-    ("temporal_tracking_late_global", 1),
-)
-
-
-@pytest.mark.parametrize("freeze,late_global_blocks", _ENCODER_FREEZE_MODES)
-def test_build_optimizer_gives_every_mode_the_same_encoder_rate_rule(
-    freeze,
-    late_global_blocks,
-):
-    """encoder_lr must reach the middle rung exactly as it reaches the full one.
+def test_build_optimizer_gives_the_encoder_blocks_their_own_rate():
+    """encoder_lr must reach the unfrozen global-attention blocks' group.
 
     build_optimizer selects the encoder group by module membership and a name
     filter, never by freeze mode or block index, so this holds by construction
@@ -3469,7 +3456,7 @@ def test_build_optimizer_gives_every_mode_the_same_encoder_rate_rule(
     refactor, and a sweep over encoder_lr is worthless if the flag misses.
     """
 
-    model = _optimizer_model(freeze, late_global_blocks)
+    model = _optimizer_model("temporal_tracking_global_attention")
 
     _, defaulted, encoder_parameters = runtime_module.build_optimizer(model, lr=1e-5)
     assert defaulted["decoder"] == 1e-5
@@ -3510,25 +3497,23 @@ def test_build_optimizer_leaves_the_narrow_mode_without_an_encoder_group():
 def test_build_optimizer_encoder_group_is_the_unfrozen_blocks_only():
     """The embedding lives in its own group, never in the encoder one."""
 
-    model = _optimizer_model("temporal_tracking_late_global", late_global_blocks=1)
+    model = _optimizer_model("temporal_tracking_global_attention")
     _, _, encoder_parameters = runtime_module.build_optimizer(model, lr=1e-5)
 
     encoder_ids = {id(parameter) for parameter in encoder_parameters}
     blocks = model.backbone.pretrained.blocks
-    assert encoder_ids == {id(parameter) for parameter in blocks[3].parameters()}
+    assert encoder_ids == {
+        id(parameter) for index in (1, 3) for parameter in blocks[index].parameters()
+    }
     embedding = model.backbone.pretrained.time_index_embedding.weight
     assert id(embedding) not in encoder_ids
 
 
 @pytest.mark.parametrize(
-    "freeze,late_global_blocks",
-    (("temporal_tracking", None), *_ENCODER_FREEZE_MODES),
+    "freeze", ("temporal_tracking", "temporal_tracking_global_attention")
 )
-def test_build_optimizer_groups_cover_every_trainable_parameter(
-    freeze,
-    late_global_blocks,
-):
-    model = _optimizer_model(freeze, late_global_blocks)
+def test_build_optimizer_groups_cover_every_trainable_parameter(freeze):
+    model = _optimizer_model(freeze)
     optimizer, _, _ = runtime_module.build_optimizer(model, lr=1e-5)
 
     grouped = sum(
@@ -3549,7 +3534,7 @@ def test_build_optimizer_rejects_a_parameter_outside_every_group():
     the group construction and a run that trains fewer parameters than it
     reports."""
 
-    model = _optimizer_model("temporal_tracking_late_global", late_global_blocks=1)
+    model = _optimizer_model("temporal_tracking_global_attention")
     # A trainable module no group selects. Not the depth head any more: the
     # geometry group now collects the reconstruction heads' trainable
     # parameters, so unfreezing one of them would be grouped, not escaped.
@@ -3557,46 +3542,6 @@ def test_build_optimizer_rejects_a_parameter_outside_every_group():
 
     with pytest.raises(RuntimeError, match="escaped every group"):
         runtime_module.build_optimizer(model, lr=1e-5)
-
-
-def test_expected_trainable_set_derives_every_k():
-    """The pinned k=4 entry and the per-block constant must span the range.
-
-    At k=14 the derivation has to land exactly on the independently pinned
-    temporal_tracking_global_attention entry: that is what proves the middle
-    rung and the full preset describe one mask, not two that happen to agree
-    at the default.
-    """
-
-    narrow_tensors, narrow_parameters = runtime_module.EXPECTED_TRAINABLE_SETS[
-        "temporal_tracking"
-    ]
-    per_block_tensors, per_block_parameters = runtime_module.LATE_GLOBAL_PER_BLOCK
-    # Every global-attention block the vitg encoder has (odd blocks from
-    # alt_start=13 to depth 40);
-    # test_late_global_at_full_k_reproduces_the_global_attention_mask pins the
-    # count on the real model.
-    all_global_blocks = 14
-
-    for k in range(1, all_global_blocks + 1):
-        assert runtime_module.expected_trainable_set(
-            "temporal_tracking_late_global", k
-        ) == (
-            narrow_tensors + per_block_tensors * k,
-            narrow_parameters + per_block_parameters * k,
-        )
-
-    assert runtime_module.expected_trainable_set(
-        "temporal_tracking_late_global",
-        all_global_blocks,
-    ) == runtime_module.EXPECTED_TRAINABLE_SETS["temporal_tracking_global_attention"]
-
-    # The k-less modes ignore k entirely.
-    for mode in ("temporal_tracking", "temporal_tracking_global_attention"):
-        assert (
-            runtime_module.expected_trainable_set(mode, None)
-            == runtime_module.EXPECTED_TRAINABLE_SETS[mode]
-        )
 
 
 # ---------------------------------------------------------------------------

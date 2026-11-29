@@ -11,8 +11,8 @@ scored.
 The arrays come from :func:`arc.training.sparse_tracking.visual_geometry`
 (the reconstruction, both camera sets, the model's own anchors) and from the
 scene's prediction bundle (the scored tracks).  This module only fixes their
-names, shapes and dtypes, and checks them on the way out and on the way in, as
-:mod:`arc.training.predictions` does for the bundles.
+names, shapes and dtypes, and checks them on the way out, as
+:mod:`arc.training.predictions` does for the bundles, and again on the way in.
 
 Frame and units
 ---------------

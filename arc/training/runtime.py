@@ -51,20 +51,12 @@ from arc.training.sparse_tracking import (
 EXPECTED_TRAINABLE_SETS = {
     "temporal_tracking": (231, 314_551_588),
     "temporal_tracking_global_attention": (483, 711_268_132),
-    # Pinned at DEFAULT_LATE_GLOBAL_BLOCKS; every other k derives from it via
-    # LATE_GLOBAL_PER_BLOCK in expected_trainable_set.
-    "temporal_tracking_late_global": (303, 427_899_172),
     # The global-attention set plus the reconstruction heads the point loss
     # trains: DualDPT's depth path (62 / 35_540_194) and CameraDec without its
     # fov head (8 / 18_902_023). The ray branch and fc_fov stay frozen.
     "temporal_tracking_global_attention_geometry": (553, 765_710_349),
 }
-# One global-attention block, measured on a meta-device Arc. The 14 are exactly
-# homogeneous, so k of them cost exactly k times this.
-LATE_GLOBAL_PER_BLOCK = (18, 28_336_896)
-DEFAULT_LATE_GLOBAL_BLOCKS = 4
 TIME_EMBEDDING_DIM = 1536
-TIME_EMBEDDING_KEY = "backbone.pretrained.time_index_embedding.weight"
 # The encoder's own width, patch size and the injections' input widths,
 # mirrored like TIME_EMBEDDING_DIM so this module stays import-light; a test
 # pins them against the meta-device Arc's real modules. ENCODER_EMBED_DIM is
@@ -112,31 +104,11 @@ REFINER_TRAINABLE = (
 )
 
 
-def expected_trainable_set(freeze_mode, late_global_blocks):
-    """(tensor count, non-embedding parameter count) the mode must produce.
-
-    The late-global entry is pinned at k = DEFAULT_LATE_GLOBAL_BLOCKS and other
-    k derive from it, so the startup assertion stays live for every k instead
-    of being skipped whenever k is not the default.
-    """
-
-    tensors, parameters = EXPECTED_TRAINABLE_SETS[freeze_mode]
-    if freeze_mode != "temporal_tracking_late_global":
-        return tensors, parameters
-    per_block_tensors, per_block_parameters = LATE_GLOBAL_PER_BLOCK
-    delta = late_global_blocks - DEFAULT_LATE_GLOBAL_BLOCKS
-    return (
-        tensors + per_block_tensors * delta,
-        parameters + per_block_parameters * delta,
-    )
-
-
 def assert_trainable_parameter_set(
     model,
     *,
     freeze_mode: str,
     max_time_indices: int,
-    late_global_blocks: int | None = None,
     depth_input: bool = False,
     camera_input: bool = False,
     refine: bool = False,
@@ -154,10 +126,7 @@ def assert_trainable_parameter_set(
     """
 
     report = model.get_trainable_parameter_report()
-    expected_tensors, expected_non_embedding = expected_trainable_set(
-        freeze_mode,
-        late_global_blocks,
-    )
+    expected_tensors, expected_non_embedding = EXPECTED_TRAINABLE_SETS[freeze_mode]
     expected_parameter_count = (
         expected_non_embedding + max_time_indices * TIME_EMBEDDING_DIM
     )
@@ -178,13 +147,12 @@ def assert_trainable_parameter_set(
     if refine:
         expected_tensors += REFINER_TRAINABLE[0]
         expected_parameter_count += REFINER_TRAINABLE[1]
-    note = "" if late_global_blocks is None else f", k={late_global_blocks}"
     if (
         report["tensor_count"] != expected_tensors
         or report["parameter_count"] != expected_parameter_count
     ):
         raise RuntimeError(
-            f"Unexpected {freeze_mode}{note} parameter set: "
+            f"Unexpected {freeze_mode} parameter set: "
             f"{report['tensor_count']} tensors / "
             f"{report['parameter_count']} parameters; expected "
             f"{expected_tensors} / {expected_parameter_count}"
@@ -314,7 +282,7 @@ def build_optimizer(
     and the embedding's name, never by the freeze mode, so a preset that unfreezes
     a different block set needs no change here.  A group with no parameter is
     left out, so every preset that trains no geometry head builds exactly the
-    groups it built before that group existed.  A test drives all four presets
+    groups it built before that group existed.  A test drives all three presets
     against this rather than leaving it as a claim.
     """
 

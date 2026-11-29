@@ -137,11 +137,6 @@ PREDICTION_KEYS = (
 # all-occluded array.
 UNTHRESHOLDED_PREDICTION_KEYS = tuple(key for key in PREDICTION_KEYS if key != "occ")
 
-# What bundles written before the confidence contract carry. Their `occ` is
-# `~gt_vis_any` -- oracle visibility -- and no post-hoc fix recovers a prediction
-# that was never made.
-LEGACY_PREDICTION_KEYS = ("pred", "gt", "occ", "query_points", "gt_vis_any")
-
 # The distance at which the confidence term's implied error `alpha/conf` is called
 # an occlusion. A module constant and not a flag: sweeping tau over the stored
 # `conf` is algebraically the same as sweeping this at fixed alpha, so a flag would
@@ -230,7 +225,11 @@ def _validate_shapes(
     visible: np.ndarray,
     occ: np.ndarray | None,
 ) -> None:
-    """The shape contract, shared by the writer's builder and the reader."""
+    """The shape contract the writer's builder checks.
+
+    The cluster repo's ``triton/arrow/bundle.py`` also calls it, loading this
+    file by path and passing ``occ``, so its name and keywords are an interface.
+    """
 
     if pred.ndim != 3 or pred.shape[-1] != 3:
         raise ValueError(f"pred must have shape (T,N,3), got {pred.shape}")
@@ -359,93 +358,3 @@ def write_scene_predictions(path: str | Path, arrays: dict[str, np.ndarray]) -> 
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **arrays)
     return path
-
-
-def read_scene_predictions(
-    path: str | Path, *, allow_unscorable: bool = False
-) -> dict[str, np.ndarray]:
-    """Load one bundle, refusing the two kinds that cannot be scored as they stand.
-
-    Both refusals are on by default and lifted by the same ``allow_unscorable``
-    opt-in, because both are about ``occ``: a consumer that sweeps ``tau`` over
-    ``conf`` reads neither, and says so by passing the flag.
-
-    * **No ``conf``** -- the bundle predates the confidence contract.  Its ``occ``
-      is ``~gt_vis_any``, i.e. oracle visibility, so its OA and AJ are
-      oracle-occlusion figures and belong in no table beside a real one.
-    * **No ``occ``** -- the run resolved no ``confidence_alpha``, so there is no
-      threshold at which to call occlusion.
-
-    Refusing rather than returning a flag is the point.  The failure being fixed is
-    a silently-wrong number nobody had reason to look at, and an advisory flag a
-    caller forgets to check reproduces it exactly.
-    """
-
-    path = Path(path)
-    with np.load(path) as loaded:
-        arrays = {name: loaded[name] for name in loaded.files}
-    keys = set(arrays)
-
-    if "conf" not in keys:
-        if not allow_unscorable:
-            raise ValueError(
-                f"{path} predates the confidence contract: it carries no `conf`, and "
-                "its `occ` is `~gt_vis_any` -- oracle visibility, not a prediction. "
-                "Any OA, AJ or delta_avg computed from it is an oracle-occlusion "
-                "figure. Re-run the eval; pass allow_unscorable=True to load it anyway"
-            )
-        return arrays
-
-    missing = set(UNTHRESHOLDED_PREDICTION_KEYS) - keys
-    unexpected = keys - set(PREDICTION_KEYS)
-    if missing or unexpected:
-        raise ValueError(
-            f"{path} prediction bundle key mismatch; missing {sorted(missing)}, "
-            f"unexpected {sorted(unexpected)}"
-        )
-
-    # Before either early return below, and deliberately. The caller that opts into
-    # an unthresholded bundle is the tau-sweeping one: it reads `conf`, `pred`, `gt`
-    # and `gt_vis_any` and indexes them against each other, so it is the caller that
-    # most needs the shape contract enforced -- checking it only on the thresholded
-    # path would be exactly backwards.
-    _validate_shapes(
-        pred=arrays["pred"],
-        gt=arrays["gt"],
-        conf=arrays["conf"],
-        queries=arrays["query_points"],
-        visible=arrays["gt_vis_any"],
-        occ=arrays.get("occ"),
-    )
-
-    tau = arrays["tau"]
-    if "occ" not in keys:
-        if not np.isfinite(tau):
-            if not allow_unscorable:
-                raise ValueError(
-                    f"{path} has no reference operating point: its run resolved no "
-                    "`confidence_alpha`, so there is no threshold at which to call "
-                    "occlusion and no `occ` was written. Sweep `tau` over `conf` "
-                    "instead; pass allow_unscorable=True to load it as it is"
-                )
-            return arrays
-        raise ValueError(
-            f"{path} carries a finite tau {float(tau)} but no `occ`; the two are "
-            "written together or not at all"
-        )
-    if not np.isfinite(tau):
-        raise ValueError(
-            f"{path} carries an `occ` beside a non-finite tau, so its occlusion call "
-            "has no threshold behind it"
-        )
-
-    # The stored occlusion must still be the one its own threshold implies. Cheap,
-    # and it is the only check that would catch a hand-edited or half-migrated file
-    # whose `occ` and `tau` have drifted apart.
-    implied = _occluded_from_confidence(arrays["conf"], tau)
-    if not np.array_equal(arrays["occ"], implied):
-        raise ValueError(
-            f"{path} stores an `occ` that is not `~(conf >= tau)` at its own recorded "
-            f"tau {float(tau)}; the figure and the threshold have been separated"
-        )
-    return arrays

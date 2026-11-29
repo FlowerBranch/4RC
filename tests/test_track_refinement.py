@@ -2576,8 +2576,6 @@ def test_the_eval_scores_every_pass_in_the_anchor_sources_frame(tmp_path, monkey
     assert len(set(expected)) == refine_iters
     assert refined["per_scene"][0]["iteration_position_losses"] == expected
     assert refined["eval_query_anchor_source"] == source
-    assert refined["oracle_query_anchor"] is (source == "query_position")
-    assert refined["ground_truth_query_anchor"] is (source == "gt_depth")
 
 
 # ----------------------------------------------------------- signatures ---

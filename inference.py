@@ -10,7 +10,6 @@ import torch
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".wmv"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"}
 TIME_INDEX_KEY = "time_index"
-TIME_EMBEDDING_KEY = "backbone.pretrained.time_index_embedding.weight"
 
 
 def collect_images(input_path):
@@ -250,7 +249,7 @@ def main():
         # inference()'s defaults, which are Arc.forward's own, run the
         # released weights' single per-slot pass, today's forward exactly.
         forward_kwargs = {}
-        if TIME_EMBEDDING_KEY in getattr(model, "consumed_legacy_missing_keys", frozenset()):
+        if Arc.TIME_EMBEDDING_KEY in getattr(model, "consumed_legacy_missing_keys", frozenset()):
             print(
                 "Warning: this checkpoint has no time-index embedding, so it was "
                 "zero-initialized. --time_indices will not change the output. Pass "

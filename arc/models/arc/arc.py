@@ -44,7 +44,6 @@ class Arc(
     TEMPORAL_FREEZE_MODES = (
         "temporal_tracking",
         "temporal_tracking_global_attention",
-        "temporal_tracking_late_global",
         "temporal_tracking_global_attention_geometry",
     )
     # The temporal presets that also train the reconstruction heads --
@@ -52,11 +51,24 @@ class Arc(
     # the training point loss (--point_weight). reconstruct keeps their graph
     # under these; every other temporal preset runs them under no_grad.
     GEOMETRY_FREEZE_MODES = ("temporal_tracking_global_attention_geometry",)
+    # State-dict keys, unlike the view-dict keys TIME_INDEX_KEY, DEPTH_KEY and
+    # CAMERA_VECTOR_KEY above, defined once here for the modules that look
+    # them up: the time-index table, the weight standing for each of the two
+    # geometry injections, and the tensor standing for the track refiner's
+    # eight. set_freeze trains each of those groups whole or not at all, and
+    # the patch saver keeps exactly the trainable tensors, so
+    # arc.training.checkpoint reads a patch's table size and its input and
+    # refiner flags off these keys. The trainer and inference.py look
+    # TIME_EMBEDDING_KEY up in consumed_legacy_missing_keys.
+    TIME_EMBEDDING_KEY = "backbone.pretrained.time_index_embedding.weight"
+    DEPTH_EMBED_KEY = "backbone.pretrained.depth_patch_embed.weight"
+    CAMERA_PROJ_KEY = "backbone.pretrained.camera_proj.weight"
+    REFINER_KEY = "motion_decoder.refiner.read_proj.weight"
     LEGACY_CHECKPOINT_MISSING_KEYS = (
-        "backbone.pretrained.time_index_embedding.weight",
-        "backbone.pretrained.depth_patch_embed.weight",
+        TIME_EMBEDDING_KEY,
+        DEPTH_EMBED_KEY,
         "backbone.pretrained.depth_patch_embed.bias",
-        "backbone.pretrained.camera_proj.weight",
+        CAMERA_PROJ_KEY,
         "backbone.pretrained.camera_proj.bias",
         # The track refiner postdates every released checkpoint. A tolerated
         # missing key is left at its constructed value -- the loader never
@@ -69,7 +81,7 @@ class Arc(
         "motion_decoder.refiner.query_proj.bias",
         "motion_decoder.refiner.key_proj.weight",
         "motion_decoder.refiner.key_proj.bias",
-        "motion_decoder.refiner.read_proj.weight",
+        REFINER_KEY,
         "motion_decoder.refiner.read_proj.bias",
     )
     LEGACY_SAFETENSOR_ALIASES = {
@@ -90,7 +102,6 @@ class Arc(
     def __init__(
         self,
         freeze="none",
-        late_global_blocks=None,
         motion_decoder_depth=4,
         motion_decoder_has_self_attention=True,
         motion_decoder_has_cross_attention=True,
@@ -148,7 +159,7 @@ class Arc(
             intermediate_layer_idx=[0, 1, 2, 3],
         )
 
-        self.set_freeze(freeze, late_global_blocks=late_global_blocks)
+        self.set_freeze(freeze)
 
     def _preprocess_input(self, views):
         images = torch.stack([view["img"] for view in views], dim=1)
@@ -488,21 +499,17 @@ class Arc(
             if index % 2 == 1
         ]
 
-    def set_freeze(self, freeze, *, late_global_blocks=None, depth_input=False, camera_input=False, refine=False):
+    def set_freeze(self, freeze, *, depth_input=False, camera_input=False, refine=False):
         supported_modes = {"none", *self.TEMPORAL_FREEZE_MODES}
         if freeze not in supported_modes:
             raise ValueError(
                 f"Unknown freeze mode '{freeze}'. Expected one of {sorted(supported_modes)}"
             )
 
-        # Every rejectable argument is rejected here, before the first
-        # requires_grad_ call, so a bad k leaves the model exactly as it was
-        # rather than half-frozen under a mode that never took effect.
-        if freeze != "temporal_tracking_late_global" and late_global_blocks is not None:
-            raise ValueError(
-                "late_global_blocks is only meaningful for freeze mode "
-                f"'temporal_tracking_late_global'; got mode {freeze!r}"
-            )
+        # The block set is resolved here, before the first requires_grad_
+        # call, so an encoder without alternating attention leaves the model
+        # exactly as it was rather than half-frozen under a mode that never
+        # took effect.
         unfrozen_block_indices = ()
         if freeze in ("temporal_tracking_global_attention", *self.GEOMETRY_FREEZE_MODES):
             # Cross-view fusion can only be learned in the blocks that attend
@@ -511,32 +518,6 @@ class Arc(
             # geometry preset trains the same blocks, plus the reconstruction
             # heads below.
             unfrozen_block_indices = self._global_attention_block_indices(freeze)
-        elif freeze == "temporal_tracking_late_global":
-            # The middle rung: the same fusion argument, but confined to the
-            # last k global-attention blocks so the earlier ones keep producing
-            # the features the frozen geometry heads were trained against.
-            # There is deliberately no default k -- a silent one would let a
-            # k=8 intent produce a k=4 mask, and the patch written from it would
-            # then load cleanly as something it is not.
-            if late_global_blocks is None:
-                raise ValueError(
-                    "Freeze mode 'temporal_tracking_late_global' requires "
-                    "late_global_blocks=K, the number of trailing "
-                    "global-attention blocks to unfreeze"
-                )
-            if isinstance(late_global_blocks, bool) or not isinstance(
-                late_global_blocks, int
-            ):
-                raise TypeError("late_global_blocks must be a positive integer")
-            if late_global_blocks < 1:
-                raise ValueError("late_global_blocks must be a positive integer")
-            available = self._global_attention_block_indices(freeze)
-            if late_global_blocks > len(available):
-                raise ValueError(
-                    f"late_global_blocks={late_global_blocks} exceeds the "
-                    f"{len(available)} global-attention blocks this encoder has"
-                )
-            unfrozen_block_indices = available[-late_global_blocks:]
         # The parts of the reconstruction heads the point loss cannot train,
         # resolved here, before the first requires_grad_ call, so a head that
         # lacks one raises with the model untouched. The loss reads depth and
@@ -596,12 +577,6 @@ class Arc(
             self.backbone.pretrained.blocks[index].requires_grad_(True)
 
         self.freeze = freeze
-        # Set for every mode, not just the late one, so re-freezing to a
-        # narrower preset cannot leave a stale k behind for the checkpoint
-        # round trip to record.
-        self.late_global_blocks = (
-            late_global_blocks if freeze == "temporal_tracking_late_global" else None
-        )
 
     def set_encoder_local_checkpointing(self, enabled):
         """Also activation-checkpoint the encoder's local-attention blocks.

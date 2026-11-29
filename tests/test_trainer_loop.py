@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 
 import train_temporal_tracking as train_cli
+from arc.models.arc.arc import Arc
 from arc.training.predictions import (
     PREDICTION_KEYS,
     UNTHRESHOLDED_PREDICTION_KEYS,
@@ -311,14 +312,12 @@ def _loop_args(tmp_path, **overrides):
         # calls, so every loop test needs it present. The model's own anchor
         # is the parser's default and today's step.
         query_anchor_source="predicted",
-        # The eval's own anchor flags. Change no gradient, so NOT stored by
+        # The eval's own anchor flag. Changes no gradient, so NOT stored by
         # _checkpoint_settings and in neither resume tier, like the guard
-        # thresholds; _eval_query_anchor_source resolves them for run_training
-        # and _plan_summary, so every loop test needs them present. None and
-        # off are the parser's defaults: the eval follows the training source.
+        # thresholds; _eval_query_anchor_source resolves it for run_training
+        # and _plan_summary, so every loop test needs it present. None is the
+        # parser's default: the eval follows the training source.
         eval_query_anchor_source=None,
-        oracle_query_anchor=False,
-        ground_truth_query_anchor=False,
         # The geometry-input training flags: stream-defining (REFUSED tier,
         # absent-default False), read by _checkpoint_settings and
         # _plan_summary, so every loop test needs them present. Off is the
@@ -341,15 +340,12 @@ def _loop_args(tmp_path, **overrides):
         # existing test assumes.
         eval_visual_scenes=[],
         eval_visual_stride=4,
-        # The eval's extra anchors and its benchmark sources, a loader's or a
-        # clip set: eval-only too, so NOT stored by _checkpoint_settings and in
-        # no resume tier. run_training resolves the anchors for every eval, and
-        # _validate_args and _has_held_out read all four, so every loop test
-        # needs them present. None is the parser's default: no extra anchor, no
-        # benchmark.
+        # The eval's extra anchors and its benchmark clip set: eval-only too, so
+        # NOT stored by _checkpoint_settings and in no resume tier. run_training
+        # resolves the anchors for every eval; _validate_args reads both, and
+        # _has_held_out and _open_benchmark the clip set, so every loop test needs
+        # them present. None is the parser's default: no extra anchor, no benchmark.
         eval_query_anchors=None,
-        eval_benchmark_dataset=None,
-        eval_benchmark_root=None,
         eval_benchmark_clips=None,
         # Where the stream came from, read by _plan_summary's scene_source
         # block and by nothing in the loop: a manifest, the mode every existing
@@ -664,7 +660,7 @@ def _seedable_model(*, zero_filled=True, max_time_indices=7):
             pretrained=_configured_time_transformer(max_time_indices)
         ),
         consumed_legacy_missing_keys=(
-            frozenset({train_cli.TIME_EMBEDDING_KEY}) if zero_filled else frozenset()
+            frozenset({Arc.TIME_EMBEDDING_KEY}) if zero_filled else frozenset()
         ),
     )
 
@@ -1783,8 +1779,8 @@ def test_each_anchor_source_reaches_the_eval_gather_and_the_step_gather(
     same seam the sync-weight recorder uses. The eval is asserted on its
     recorded kwargs AND on the markers it writes, because the markers are what
     a later reader has. It scores on ``source`` for a run trained against
-    ``gt_depth``, so the written training source and the two booleans derived
-    from the eval's reading cannot both come from one value. With a
+    ``gt_depth``, so the written training source and the eval's reading
+    cannot both come from one value. With a
     ground-truth source the eval gathers a second time, bare: the anchor-error
     readout describes the model's own anchor, which the source replaced for
     scoring. train_step, at the same source, spells it on its one gather.
@@ -1833,8 +1829,6 @@ def test_each_anchor_source_reaches_the_eval_gather_and_the_step_gather(
         (tmp_path / "out" / "eval" / "step-1" / "metrics.json").read_text()
     )
     for record in (metrics, written):
-        assert record["oracle_query_anchor"] is (source == "query_position")
-        assert record["ground_truth_query_anchor"] is (source == "gt_depth")
         assert record["query_anchor_source"] == "gt_depth"
         assert record["eval_query_anchor_source"] == source
 
@@ -2945,11 +2939,9 @@ def test_the_skip_causes_are_distinguished(tmp_path):
 
     absent = SceneProviderError("scene '0001' is not in the pool at '/root' (0 scenes)")
     small = SceneProviderError("scene '0002': only 3 eligible tracks, below ...")
-    empty = SceneProviderError("scene '0003': ... leaves nothing to supervise")
 
     assert train_cli.scene_skip_cause(absent) == "scene_absent"
     assert train_cli.scene_skip_cause(small) == "pool_too_small"
-    assert train_cli.scene_skip_cause(empty) == "no_recorded_tracks_present"
     assert train_cli.scene_skip_cause(SceneProviderError("unrecognised")) == "other"
 
 
@@ -2991,74 +2983,6 @@ def test_the_val_flag_pair_is_checked_by_the_argument_validator(tmp_path):
 
     args.val_data_root = "/held/out/dir"
     train_cli._validate_args(args)
-
-
-def test_the_oracle_anchor_needs_a_held_out_set(tmp_path):
-    """--oracle_query_anchor touches only the held-out eval, so without a
-    held-out set it is silently inert -- and run_summary.json would still
-    record it, filing a run as oracle-anchored when nothing was measured."""
-
-    args = _validator_args(tmp_path, oracle_query_anchor=True)
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"--oracle_query_anchor needs a held-out set "
-            r"\(--val_scenes_file, --eval_benchmark_dataset or "
-            r"--eval_benchmark_clips\)"
-        ),
-    ):
-        train_cli._validate_args(args)
-
-    args.val_scenes_file = "val.json"
-    args.val_data_root = "/held/out/dir"
-    train_cli._validate_args(args)
-
-
-def test_the_ground_truth_anchor_needs_a_held_out_set(tmp_path):
-    """Same guard as its sibling: the flag touches only the held-out eval, so
-    without a held-out set it is silently inert while run_summary.json would
-    still file the run as ground-truth-anchored."""
-
-    args = _validator_args(tmp_path, ground_truth_query_anchor=True)
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"--ground_truth_query_anchor needs a held-out set "
-            r"\(--val_scenes_file, --eval_benchmark_dataset or "
-            r"--eval_benchmark_clips\)"
-        ),
-    ):
-        train_cli._validate_args(args)
-
-    args.val_scenes_file = "val.json"
-    args.val_data_root = "/held/out/dir"
-    train_cli._validate_args(args)
-
-
-def test_the_anchor_diagnostics_are_refused_together_at_parse_time(tmp_path):
-    """One eval writes one curve, and a curve cannot be anchored two ways."""
-
-    args = _validator_args(
-        tmp_path,
-        oracle_query_anchor=True,
-        ground_truth_query_anchor=True,
-        val_scenes_file="val.json",
-        val_data_root="/held/out/dir",
-    )
-    with pytest.raises(ValueError, match="cannot be combined with"):
-        train_cli._validate_args(args)
-
-    for flag in ("oracle_query_anchor", "ground_truth_query_anchor"):
-        train_cli._validate_args(
-            _validator_args(
-                tmp_path,
-                val_scenes_file="val.json",
-                val_data_root="/held/out/dir",
-                **{flag: True},
-            )
-        )
 
 
 def test_the_depth_clip_defaults_to_the_paired_runs_value_and_is_a_float():
@@ -4607,21 +4531,14 @@ def test_a_resume_restores_the_pinned_alpha_rather_than_re_resolving_it(tmp_path
     )
 
 
-@pytest.mark.parametrize(
-    "flag, value",
-    (
-        ("eval_query_anchor_source", "gt_depth"),
-        ("oracle_query_anchor", True),
-        ("ground_truth_query_anchor", True),
-    ),
-)
-def test_the_eval_anchor_flags_are_not_resume_settings(tmp_path, flag, value):
-    """Eval-only and gradient-free, so none defines a stream: stored nowhere in
+def test_the_eval_anchor_flag_is_not_a_resume_setting(tmp_path):
+    """Eval-only and gradient-free, so it defines no stream: stored nowhere in
     the checkpoint, compared by neither tier, absent from the absent-defaults
-    map, like the guard thresholds. A segment may switch any of them on to
-    score a checkpoint on a different anchor and off again."""
+    map, like the guard thresholds. A segment may switch it on to score a
+    checkpoint on a different anchor and off again."""
 
-    stored = train_cli._checkpoint_settings(_loop_args(tmp_path, **{flag: value}))
+    flag = "eval_query_anchor_source"
+    stored = train_cli._checkpoint_settings(_loop_args(tmp_path, **{flag: "gt_depth"}))
     assert flag not in stored
     assert flag not in train_cli._RESUME_SETTINGS_REFUSED
     assert flag not in train_cli._RESUME_SETTINGS_WARNED
@@ -6167,16 +6084,10 @@ def test_every_step_is_flushed_to_the_history_file(tmp_path, monkeypatch):
     records = _history(tmp_path)
     assert [record["step"] for record in records] == [0, 1, 2]
     # One record per StepOutcome field, under the dataclass's own names, so the
-    # file and the in-memory history cannot drift into two vocabularies -- plus
-    # the two columns append_step_history derives for resuming runs that predate
-    # anchor_sample_counts. Delete both with that write; see its docstring.
+    # file and the in-memory history cannot drift into two vocabularies.
     assert set(records[0]) == {
         field.name for field in dataclasses.fields(train_cli.StepOutcome)
-    } | {"anchor_count", "active_anchor_count"}
-    assert records[0]["anchor_count"] == len(records[0]["anchor_sample_counts"])
-    assert records[0]["active_anchor_count"] == sum(
-        1 for count in records[0]["anchor_sample_counts"] if count > 0
-    )
+    }
     # The two things that were being computed and thrown away.
     assert "clipped_total" in records[0]["gradient_norms"]
     assert records[0]["confidence"] is not None

@@ -30,7 +30,6 @@ from arc.training.manifest_plan import (
     SKIP_TOO_FEW_VIEWS,
     SKIP_UNREPLAYABLE,
     ManifestPlanError,
-    StepPlan,
     plan_manifest,
     plan_record,
     require_cameras,

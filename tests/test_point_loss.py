@@ -1333,10 +1333,7 @@ def test_the_gate_changes_no_value_in_any_preset(freeze):
     no_grad decides first; the geometry preset is the pair that differs."""
 
     model = _GeometryTinyArc()
-    model.set_freeze(
-        freeze,
-        late_global_blocks=1 if freeze == "temporal_tracking_late_global" else None,
-    )
+    model.set_freeze(freeze)
     _as_the_trainer_runs_it(model)
     feats = _taps(10)
 

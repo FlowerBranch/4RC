@@ -968,8 +968,8 @@ def test_a_manifest_still_counts_distinct_scenes_by_name(tmp_path, monkeypatch):
 
 def test_main_trains_through_the_dispatcher_and_scores_through_the_kubric_provider():
     """main() cannot run without a GPU, so its wiring is read: the training loop
-    gets the by-root dispatcher, while the held-out set and the track-id summary
-    keep the Kubric provider -- a strict dispatcher would refuse --val_data_root."""
+    gets the by-root dispatcher, while the held-out set keeps the Kubric
+    provider -- a strict dispatcher would refuse --val_data_root."""
 
     import ast
 

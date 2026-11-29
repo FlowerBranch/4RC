@@ -82,7 +82,7 @@ def test_gradient_norm_is_zero_when_nothing_carries_a_gradient():
 # ------------------------------------------------------------- build_optimizer ---
 
 
-def _meta_arc(freeze="none", max_time_indices=32, late_global_blocks=None):
+def _meta_arc(freeze="none", max_time_indices=32):
     """A full Arc with no allocated storage, as test_time_indexing builds one."""
 
     original_linspace = torch.linspace
@@ -98,14 +98,14 @@ def _meta_arc(freeze="none", max_time_indices=32, late_global_blocks=None):
     finally:
         torch.linspace = original_linspace
     if freeze != "none":
-        model.set_freeze(freeze, late_global_blocks=late_global_blocks)
+        model.set_freeze(freeze)
     return model
 
 
 def test_injection_trainable_sets_match_the_meta_arc_modules():
     """The per-injection constants are arithmetic from embed_dim and patch
-    size; this proves the arithmetic against the real modules, the way the
-    late-global per-block entry is proven against a meta-device Arc."""
+    size; this proves the arithmetic against the real modules of a
+    meta-device Arc."""
 
     pretrained = _meta_arc().backbone.pretrained
     assert runtime.DEPTH_EMBED_TRAINABLE == (
@@ -356,30 +356,24 @@ def test_anchor_tracks_passes_refinement_only_when_set():
 
 
 @pytest.mark.parametrize(
-    "freeze_mode, late_global_blocks",
+    "freeze_mode",
     [
-        ("temporal_tracking", None),
-        ("temporal_tracking_global_attention", None),
-        ("temporal_tracking_late_global", runtime.DEFAULT_LATE_GLOBAL_BLOCKS),
-        ("temporal_tracking_global_attention_geometry", None),
+        "temporal_tracking",
+        "temporal_tracking_global_attention",
+        "temporal_tracking_global_attention_geometry",
     ],
 )
-def test_build_optimizer_covers_every_trainable_parameter_in_every_preset(
-    freeze_mode,
-    late_global_blocks,
-):
+def test_build_optimizer_covers_every_trainable_parameter_in_every_preset(freeze_mode):
     """The claim that let the extraction leave this function alone.
 
     ``build_optimizer`` selects groups by ``requires_grad`` and the embedding's
     name, never by the freeze mode, so a new preset needs no change here unless
     it trains a module no group selects -- the geometry preset's reconstruction
-    heads, which got their own group. That is an argument until a preset it was
-    not written against is driven through it -- ``temporal_tracking_late_global``
-    postdates the function, so it is the one that makes this a check rather than
-    a restatement.
+    heads, which got their own group. That is an argument until every preset
+    the trainer runs is driven through it, which is what this does.
     """
 
-    model = _meta_arc(freeze_mode, late_global_blocks=late_global_blocks)
+    model = _meta_arc(freeze_mode)
 
     optimizer, learning_rates, encoder_parameters = runtime.build_optimizer(
         model,
@@ -399,7 +393,7 @@ def test_build_optimizer_covers_every_trainable_parameter_in_every_preset(
         if parameter.requires_grad
     )
     assert grouped == trainable
-    expected_tensors, _ = runtime.expected_trainable_set(freeze_mode, late_global_blocks)
+    expected_tensors, _ = runtime.EXPECTED_TRAINABLE_SETS[freeze_mode]
     assert sum(1 for _ in model.parameters() if _.requires_grad) == expected_tensors
     # The narrow preset unfreezes no encoder block, so its rate is reported as
     # None rather than as a rate that governs nothing.

@@ -338,8 +338,8 @@ def test_explicit_slots_are_extras_in_the_order_given_and_canonical(tmp_path):
     [
         (
             {"val_scenes_file": None, "val_data_root": None, "eval_query_anchors": ["all"]},
-            r"--eval_query_anchors needs a held-out set \(--val_scenes_file, "
-            r"--eval_benchmark_dataset or --eval_benchmark_clips\)",
+            r"--eval_query_anchors needs a held-out set \(--val_scenes_file or "
+            r"--eval_benchmark_clips\)",
         ),
         ({"eval_query_anchors": ["all", "0:1"]}, "or 'all' alone"),
         ({"eval_query_anchors": ["0"]}, "^--eval_query_anchors entries must look like"),
@@ -382,16 +382,13 @@ def test_the_flag_is_stored_nowhere_a_resume_reads(tmp_path):
         tmp_path,
         eval_every=500,
         eval_query_anchors=["all"],
-        eval_benchmark_dataset="kubric-multiview-v3-views0123-cached",
-        eval_benchmark_root="/bench",
     )
     train_cli._validate_args(args)
 
     settings = train_cli._checkpoint_settings(args)
     tiers = train_cli._RESUME_SETTINGS_REFUSED + train_cli._RESUME_SETTINGS_WARNED
-    for name in ("eval_query_anchors", "eval_benchmark_dataset", "eval_benchmark_root"):
-        assert name not in settings
-        assert name not in tiers
+    assert "eval_query_anchors" not in settings
+    assert "eval_query_anchors" not in tiers
     plain = _held_out_args(tmp_path)
     train_cli._validate_args(plain)
     assert settings == train_cli._checkpoint_settings(plain)

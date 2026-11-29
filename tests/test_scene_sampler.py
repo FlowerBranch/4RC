@@ -743,7 +743,8 @@ def test_the_validator_fixture_still_validates_in_manifest_mode(tmp_path):
 
 def test_a_manifest_plan_gains_exactly_the_scene_source_key(tmp_path, monkeypatch):
     """Manifest mode is unchanged: the pinned key sets of plan.json at 607d232,
-    plus ``scene_source``, and the settings block untouched."""
+    plus ``scene_source``, and the settings block without the eval-anchor
+    booleans."""
 
     records = [_record(step=i, seq_name=f"{i:04d}") for i in range(3)]
     manifest = _write_manifest(tmp_path / "manifest.jsonl", records)
@@ -766,9 +767,9 @@ def test_a_manifest_plan_gains_exactly_the_scene_source_key(tmp_path, monkeypatc
     assert set(summary["settings"]) == {
         "adaptive_query_anchors", "camera_input", "confidence_alpha", "confidence_weight",
         "depth_input", "encoder_local_checkpointing", "eval_query_anchor_source",
-        "excluded_data_roots", "grad_accum", "ground_truth_query_anchor", "max_time_indices",
+        "excluded_data_roots", "grad_accum", "max_time_indices",
         "merge_synchronized_slots", "min_views", "num_optimizer_steps", "observation_budget",
-        "oracle_query_anchor", "point_weight", "query_anchor_source", "query_anchors",
+        "point_weight", "query_anchor_source", "query_anchors",
         "realized_val_query_anchors", "refine_gamma", "refine_iters", "resolved_confidence_alpha",
         "stride", "sync_weight", "time_embedding_init", "time_embedding_init_scale",
         "velocity_weight", "warmup_optimizer_steps",

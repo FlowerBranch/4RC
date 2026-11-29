@@ -992,8 +992,8 @@ def test_refinement_iteration_weights_refuse_bad_inputs(iterations, gamma, error
     would silently mean 1.0; a zero gamma zeroes every iteration but the
     last, one above 1 inverts the discount, and a non-finite one poisons the
     backwarded scalar while the reported loss -- the undiscounted final
-    Huber -- stays finite. Types match set_freeze's k: TypeError for the
-    kind of the value, ValueError for its range."""
+    Huber -- stays finite. Types match Arc's max_time_indices check:
+    TypeError for the kind of the value, ValueError for its range."""
 
     with pytest.raises(error):
         refinement_iteration_weights(iterations, gamma)

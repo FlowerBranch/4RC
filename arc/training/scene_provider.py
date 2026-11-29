@@ -68,12 +68,10 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Mapping, Sequence
 
-import numpy as np
 import torch
 
 from arc.croco.utils.misc import is_main_process
@@ -101,54 +99,6 @@ def rotation_from_degrees(rot_x_deg: float, rot_y_deg: float) -> torch.Tensor:
         dtype=torch.float32,
     )
     return rotation_y @ rotation_x
-
-
-@dataclass(frozen=True)
-class TrackSelection:
-    """Where each requested track sits along the loaded sample's track axis."""
-
-    positions: tuple[int, ...]
-    requested: int
-    missing: tuple[int, ...]
-
-    @property
-    def found(self) -> int:
-        return len(self.positions)
-
-
-def select_tracks_positionally(sample_track_indices, requested) -> TrackSelection:
-    """Map a record's scene-level track ids onto columns of the loaded sample.
-
-    **Positional, never set-based.**  ``track_indices`` may repeat by design --
-    the loader draws from a "dynamic" and a "very dynamic" pool, the second a
-    subset of the first -- and a repeat is a second, independent column with its
-    own query timestep.  A ``set`` or a dict keyed by id silently drops it, so a
-    repeated id here yields two positions, both pointing at the same column.
-
-    Ids the sample does not carry are reported rather than skipped: whether that
-    is tolerable is the caller's policy, and it is the question the cluster's
-    two-draw probe exists to settle.
-    """
-
-    lookup: dict[int, int] = {}
-    for position, value in enumerate(sample_track_indices):
-        # First occurrence wins, so a pool that itself repeats an id still maps
-        # deterministically.
-        lookup.setdefault(int(value), position)
-
-    positions = []
-    missing = []
-    for value in requested:
-        position = lookup.get(int(value))
-        if position is None:
-            missing.append(int(value))
-        else:
-            positions.append(position)
-    return TrackSelection(
-        positions=tuple(positions),
-        requested=len(list(requested)),
-        missing=tuple(missing),
-    )
 
 
 def apply_recorded_scene_transform(sample, scene_transform: dict | None):
@@ -271,9 +221,7 @@ class MVTrackerSceneProvider:
     71-81% of any draw's ids.  Both follow from the pool being rebuilt from
     post-crop visibility on every load, with the crop drawn from the global
     ``np.random`` stream and never recorded, so **no re-load can reproduce a
-    recorded draw.**  Honouring ``track_indices`` is therefore opt-in
-    (``honour_recorded_tracks``), and even then a missing id is counted, never
-    fatal -- a raise would fire on essentially every real record.
+    recorded draw**, and a record's ``track_indices`` are not read.
 
     What the replay guarantees: the same scenes, the same windows, the same view
     sets, in the same order at the same steps.
@@ -297,7 +245,6 @@ class MVTrackerSceneProvider:
         size: int = 512,
         patch_size: int = 14,
         min_shared_queries: int = 64,
-        honour_recorded_tracks: bool = False,
         max_depth: float = 24.0,
         query_anchor_slots: Sequence[tuple[int, int]] = ((0, 0),),
         adaptive_query_anchors: bool = False,
@@ -325,7 +272,6 @@ class MVTrackerSceneProvider:
         # Now guards "this scene's own pool is too small to be worth a step",
         # not "too little of a recorded draw survived".
         self.min_shared_queries = min_shared_queries
-        self.honour_recorded_tracks = honour_recorded_tracks
         # Relative (view_slot, time_slot) pairs, resolved per step against the
         # plan's own ordered cameras and times, in priority order -- the first
         # is primary and owns the Sim(3). The default resolves to
@@ -336,10 +282,6 @@ class MVTrackerSceneProvider:
         # resolve_query_anchors. Off is the contract every archived run trained
         # under.
         self.adaptive_query_anchors = bool(adaptive_query_anchors)
-        # Reported rather than raised on: how much of the recorded draw the
-        # opt-in path failed to find. Meaningless when the flag is off.
-        self.missing_track_ids = 0
-        self.requested_track_ids = 0
         # Keyed on data_root alone, which is now fully determining.
         self._datasets: dict[str, object] = {}
 
@@ -496,39 +438,18 @@ class MVTrackerSceneProvider:
             "max_depth": self.max_depth,
         }
 
-    def select_columns(self, plan, pool) -> TrackSelection:
-        """Which columns of the loaded sample this step supervises.
+    def check_track_pool(self, plan, pool) -> None:
+        """Refuse a scene whose eligible track pool is too small for a step.
 
-        Split out of :meth:`__call__` so the route can be tested without
-        MVTracker importable -- the branch it picks is the one V6(c) inverted,
-        and it would otherwise be reachable only behind a full ``Datapoint``.
+        A step supervises every column of the loaded sample: the scene's own
+        eligible pool, in pool order (V6(c): a recorded draw is not
+        reproducible, so the record's is never read). Split out of
+        :meth:`__call__` so the guard can be tested without MVTracker
+        importable; it would otherwise be reachable only behind a full
+        ``Datapoint``.
         """
 
-        # The guard is on the pool, on both routes. Applying it to the matched
-        # count instead would re-impose what the inversion removed -- a small
-        # intersection is the *expected* case under V6(c), not a broken scene.
         require_track_pool(plan.seq_name, len(pool), self.min_shared_queries)
-
-        if not (self.honour_recorded_tracks and plan.track_indices):
-            return TrackSelection(
-                positions=tuple(range(len(pool))), requested=len(pool), missing=()
-            )
-
-        # Opt-in, and it can never be complete: see the class docstring.
-        # A missing id is counted, never fatal.
-        selection = select_tracks_positionally(pool, plan.track_indices)
-        self.missing_track_ids += len(selection.missing)
-        self.requested_track_ids += selection.requested
-        if not selection.positions:
-            # Distinct from the guard above: the pool is fine and the record
-            # simply shares nothing with it, which leaves no columns to gather
-            # and would otherwise index the sample with an empty tensor.
-            raise SceneProviderError(
-                f"scene {plan.seq_name!r}: none of the {selection.requested} "
-                f"recorded track ids are in its {len(pool)}-entry eligible pool, "
-                "so --honour_recorded_tracks leaves nothing to supervise"
-            )
-        return selection
 
     def resolve_query_anchors(self, plan) -> tuple[tuple[int, int], ...]:
         """The step's absolute (camera id, original time) anchors, from slots.
@@ -576,14 +497,7 @@ class MVTrackerSceneProvider:
             raise SceneProviderError(f"scene {plan.seq_name!r} failed to load")
 
         apply_recorded_scene_transform(sample, plan.scene_transform)
-
-        selection = self.select_columns(plan, sample.sample_track_indices or [])
-        columns = torch.tensor(selection.positions, dtype=torch.long)
-        sample.trajectory_3d = sample.trajectory_3d[:, columns]
-        sample.visibility = sample.visibility[:, :, columns]
-        sample.query_points_3d = sample.query_points_3d[columns]
-        if getattr(sample, "valid", None) is not None:
-            sample.valid = sample.valid[:, columns]
+        self.check_track_pool(plan, sample.sample_track_indices or [])
 
         return scene_from_datapoint(
             sample,
@@ -724,8 +638,8 @@ class DumpClipSceneProvider:
 
     What it shares with :class:`MVTrackerSceneProvider`, by the same code: the
     anchor slots and their resolution, the ``--min_shared_queries`` guard over
-    the clip's own tracks (every track is supervised, as for an empty
-    ``track_indices``), the world transform (``apply_recorded_scene_transform``,
+    the clip's own tracks (every track is supervised, as on the Kubric path),
+    the world transform (``apply_recorded_scene_transform``,
     so ``track_upscaling_factor`` absorbs the scale), ``build_scene``, and the
     one depth cap: label depth beyond ``max_depth`` is zeroed before the
     transform, as MVTracker's loader zeroes Kubric's (kubric_multiview_dataset.py
@@ -838,271 +752,11 @@ class SceneProviderByRoot:
         return provider(plan)
 
 
-# --- Held-out benchmarks. The eval can score an MVTracker benchmark in place of
-# the --val_scenes_file scenes, and such a set is opened by the benchmark's OWN
-# protocol -- its family's from_name, exactly the call 4I4's
-# triton/4rc/multiview/dump_common.py::build_dataset makes (Kubric's at subset
-# "test") -- never by the replay's dataset_overrides above: the point is to
-# score the queries MVTracker's figures are scored on. One entry per dataset
-# family, matched by name prefix: Kubric and DexYCB.
-#
-# A benchmark 4I4 wrote as a clip set (--eval_benchmark_clips) is the other
-# held-out benchmark: BenchmarkClipSceneProvider, at the end of this section,
-# reads it with this repo's clip reader and imports nothing from MVTracker.
-# Panoptic arrives only that way. The loader entries stay until
-# benchmark_clip_parity.py has matched the two readings on the cluster.
-
-
-def _kubric_benchmark_refusal(name: str) -> str | None:
-    """Why a Kubric name cannot be a held-out benchmark, or None.
-
-    Only a ``-cached`` name reads the shipped track set: without it the loader
-    redraws every scene's tracks and queries (kubric_multiview_dataset.py:945,
-    MVTracker 4002795), so the scored queries would not be the benchmark's.
-    """
-
-    if not name.endswith("-cached"):
-        return (
-            f"--eval_benchmark_dataset {name!r} reads no cached track set: only a "
-            "name ending in -cached scores the benchmark's own queries (512 per "
-            "scene, shipped with the test data); any other redraws them per scene"
-        )
-    return None
-
-
-def _open_kubric_benchmark(name: str, root: str, *, max_depth: float):
-    """MVTracker's Kubric test set, by its own protocol plus one label-depth cap.
-
-    The kwargs are ``from_name``'s at subset ``"test"`` with exactly one key
-    set on top, ``max_depth``: the constructor's evaluation default is 1000,
-    while the held-out scenes load at the run's ``--kubric_max_depth``. It only
-    zeroes depth maps (kubric_multiview_dataset.py:882), which feed the Sim(3)
-    fit and the anchor depth gate, so without it the benchmark would align and
-    admit on far background the held-out curve never sees. The scored tracks,
-    visibility and queries come from the track cache, whose key ignores
-    ``max_depth`` (kubric_multiview_dataset.py:515-527).
-
-    Refuses a set with a scene whose track cache is missing: the loader would
-    redraw that scene's queries and write a new cache file into the dataset
-    root on first load (kubric_multiview_dataset.py:925-934).  The location
-    rule is the loader's own (:925-931): an archived scene keeps its cache
-    under ``<data_root>/_trackcache/<scene>/``, a directory scene under
-    ``<scene>/cache/``.
-    """
-
-    try:
-        from mvtracker.datasets.kubric_multiview_dataset import KubricMultiViewDataset
-        from mvtracker.datasets.scene_archive import ARCHIVE_SUFFIX
-    except ImportError as error:  # pragma: no cover - environment-dependent
-        raise SceneProviderError(
-            "the benchmark needs MVTracker's loader importable, so that it is "
-            "opened by the benchmark's own protocol. Run in RC_ENV with the "
-            f"mvtracker checkout on PYTHONPATH ({error})"
-        ) from error
-
-    kwargs = KubricMultiViewDataset.from_name(
-        name, dataset_root=root, subset="test", just_return_kwargs=True
-    )
-    kwargs["max_depth"] = max_depth
-    dataset = KubricMultiViewDataset(**kwargs)
-    missing = []
-    for scene_name, scene_path in zip(dataset.seq_names, dataset.seq_paths):
-        cache_root = (
-            os.path.join(dataset.data_root, "_trackcache", scene_name)
-            if scene_path.endswith(ARCHIVE_SUFFIX)
-            else os.path.join(scene_path, "cache")
-        )
-        cache_file = os.path.join(cache_root, f"{dataset.cache_name}.npz")
-        if not os.path.isfile(cache_file):
-            missing.append(cache_file)
-    if missing:
-        raise ValueError(
-            f"{len(missing)} of {len(dataset.seq_names)} scenes of {name!r} at "
-            f"{kwargs['data_root']!r} have no cached track file (first: "
-            f"{missing[0]}). MVTracker would redraw their queries and write the "
-            "file into the dataset root on first load, so the scored queries "
-            "would not be the benchmark's"
-        )
-    return dataset, kwargs
-
-
-# DexYCB's from_name builds its dataset itself, and its loader caps no depth,
-# crops no clip and records no camera ids, so the opener reads what the
-# provider checks off the data and _FromNameTestSet completes every sample.
-# Panoptic's loader has the same shape.
-
-_DEXYCB_PREFIX = "dex-ycb-multiview"
-_DEXYCB_BENCHMARK_NAME = re.compile(r"dex-ycb-multiview-views(\d+)-cached")
-# from_name's tokens that change what the model sees or what is scored, in its
-# parse order (dexycb_multiview_dataset.py:39-87, MVTracker 4002795).
-_DEXYCB_REFUSED_TOKENS = (
-    (
-        r"-(?:duster|vggt)\d*(?:cleaned)?",
-        "swaps the sensor depth for an estimate, and that depth is what the "
-        "Sim(3) fit and the anchor depth gate read",
-    ),
-    (r"-novelviews\d*", "loads cameras beyond the returned ones as novel views"),
-    (
-        r"-removehand",
-        "drops the hand's tracks: another scored set, under another track cache",
-    ),
-    (r"-single", "is MVTracker's one-query-at-a-time predictor mode"),
-    (r"-2dpt", "scores 2-D point tracks, not 3-D"),
-)
-
-
-def _dexycb_benchmark_refusal(name: str) -> str | None:
-    """Why a DexYCB name cannot be a held-out benchmark, or None.
-
-    Exactly ``dex-ycb-multiview-views<digits>-cached`` is accepted: the sensor
-    depth, the cameras named digit by digit and each once, every one of the
-    set's tracks, and the shipped track cache. Every other token from_name
-    parses changes what the model sees or what is scored, and is named.
-    """
-
-    match = _DEXYCB_BENCHMARK_NAME.fullmatch(name)
-    if match is not None:
-        digits = match.group(1)
-        if len(set(digits)) != len(digits):
-            return (
-                f"--eval_benchmark_dataset {name!r} names a camera twice "
-                f"(views{digits}); every returned view must be its own camera"
-            )
-        return None
-    rest = name[len(_DEXYCB_PREFIX):]
-    for pattern, reason in _DEXYCB_REFUSED_TOKENS:
-        token = re.search(pattern, rest)
-        if token is not None:
-            return (
-                f"--eval_benchmark_dataset {name!r}: {token.group(0)} {reason}; "
-                "only dex-ycb-multiview-views<digits>-cached is scored"
-            )
-    if not rest.endswith("-cached"):
-        return (
-            f"--eval_benchmark_dataset {name!r} reads no cached track set: only a "
-            "name ending in -cached scores the benchmark's own queries (384 per "
-            "scene, cached beside each scene's frames); any other draws them "
-            "anew and writes a cache file into the dataset root"
-        )
-    if "-views" not in rest:
-        return (
-            f"--eval_benchmark_dataset {name!r} names no cameras: write them as "
-            "-views<digits> (from_name's default is views0123)"
-        )
-    return (
-        f"--eval_benchmark_dataset {name!r} is not of the form "
-        "dex-ycb-multiview-views<digits>-cached"
-    )
-
-
-def _scene_frame_count(name: str, data_root: str, scene_name: str, views) -> int:
-    """One DexYCB scene's frame count, read as its loader reads the frames.
-
-    The scene's ``view_*`` entries, sorted and indexed by view number, then
-    every file of ``rgb/`` and of ``depth/`` (dexycb_multiview_dataset.py
-    :220-239). The loader stacks the returned views (:254-256), so they must
-    agree, in both folders; a disagreement or a missing folder would end the
-    run at the first load, after the model's.
-    """
-
-    scene_dir = os.path.join(data_root, scene_name)
-    folders = sorted(
-        entry for entry in os.listdir(scene_dir) if entry.startswith("view_")
-    )
-    counts = {}
-    for view in views:
-        if view >= len(folders):
-            raise ValueError(
-                f"scene {scene_name!r} of {name!r} at {data_root!r} has "
-                f"{len(folders)} view folders, but the set returns view {view}"
-            )
-        for kind in ("rgb", "depth"):
-            folder = os.path.join(scene_dir, folders[view], kind)
-            if not os.path.isdir(folder):
-                raise ValueError(
-                    f"scene {scene_name!r} of {name!r} has no {kind} folder at "
-                    f"{folder!r}"
-                )
-            counts[f"{folders[view]}/{kind}"] = len(os.listdir(folder))
-    if len(set(counts.values())) != 1:
-        listed = ", ".join(f"{folder} {count}" for folder, count in counts.items())
-        raise ValueError(
-            f"scene {scene_name!r} of {name!r} at {data_root!r} holds different "
-            f"frame counts across its returned views ({listed}); the loader "
-            "stacks them, so it would fail at the first load"
-        )
-    return next(iter(counts.values()))
-
-
-def _open_dexycb_benchmark(name: str, root: str, *, max_depth: float):
-    """MVTracker's DexYCB test set, by its own protocol, completed per sample.
-
-    ``from_name(name, dataset_root=root)`` builds the dataset itself -- it
-    takes no subset and returns no kwargs (dexycb_multiview_dataset.py:22-105,
-    MVTracker 4002795) -- so what the provider checks is read off the dataset
-    and the data: ``data_root`` (``<root>/dex-ycb-multiview``),
-    ``views_to_return``, and ``scene_frames``, each scene's frame count. There
-    is no ``seq_len``: the loader loads every frame on disk (:233), and the
-    set's scenes run 24 or 25 frames, so the provider holds each scene to the
-    window instead.
-
-    Refuses, before any load, what a load would trip over or write: a missing
-    dataset directory (the constructor lists it, :151); a scene whose track
-    cache is missing -- the loader would draw new queries and write the file
-    into the dataset root (:385-387, :464-475); and a scene whose returned
-    views disagree on their frames (:func:`_scene_frame_count`).
-    """
-
-    try:
-        from mvtracker.datasets.dexycb_multiview_dataset import DexYCBMultiViewDataset
-    except ImportError as error:
-        raise SceneProviderError(
-            "the benchmark needs MVTracker's DexYCB loader importable, so that it "
-            "is opened by the benchmark's own protocol; the module imports pandas "
-            "and matplotlib at module level. Run in RC_ENV with the mvtracker "
-            f"checkout on PYTHONPATH ({error})"
-        ) from error
-
-    # The loader's own join (:93), checked before from_name lists it.
-    data_root = os.path.join(root, _DEXYCB_PREFIX)
-    if not os.path.isdir(data_root):
-        raise ValueError(
-            f"--eval_benchmark_dataset {name!r} has no dataset directory at "
-            f"{data_root!r}: --eval_benchmark_root must be the root holding "
-            f"{_DEXYCB_PREFIX}"
-        )
-    dataset = DexYCBMultiViewDataset.from_name(name, dataset_root=root)
-    views = [int(view) for view in dataset.views_to_return]
-    missing = [
-        cache_file
-        for cache_file in (
-            os.path.join(
-                dataset.data_root, scene_name, "cache", f"{dataset.cache_name}.npz"
-            )
-            for scene_name in dataset.seq_names
-        )
-        if not os.path.isfile(cache_file)
-    ]
-    if missing:
-        raise ValueError(
-            f"{len(missing)} of {len(dataset.seq_names)} scenes of {name!r} at "
-            f"{dataset.data_root!r} have no cached track file (first: "
-            f"{missing[0]}). MVTracker would redraw their queries and write the "
-            "file into the dataset root on first load, so the scored queries "
-            "would not be the benchmark's"
-        )
-    scene_frames = {
-        str(scene_name): _scene_frame_count(name, dataset.data_root, scene_name, views)
-        for scene_name in dataset.seq_names
-    }
-    return (
-        _FromNameTestSet(dataset, views=views, max_depth=max_depth),
-        {
-            "data_root": dataset.data_root,
-            "views_to_return": views,
-            "scene_frames": scene_frames,
-        },
-    )
+# --- Held-out benchmarks. The eval can score a benchmark in place of the
+# --val_scenes_file scenes: one 4I4 wrote as a clip set (--eval_benchmark_clips),
+# which BenchmarkClipSceneProvider, at the end of this section, reads with this
+# repo's clip reader and nothing imported from MVTracker. Kubric, DexYCB and
+# Panoptic all arrive that way.
 
 
 class _LabelDepthReport:
@@ -1110,9 +764,9 @@ class _LabelDepthReport:
 
     One line, out of the scene's valid (positive) pixels, on rank 0, the first
     time the scene loads in this process: the count cannot change between loads,
-    and every rank loads every scene at the preflight.  Both benchmark readers
-    print it -- a loader-built set's (:class:`_FromNameTestSet`) and a clip set's
-    (:class:`BenchmarkClipSceneProvider`) -- so it is spelled here once.
+    and every rank loads every scene at the preflight.  The clip set's reader
+    (:class:`BenchmarkClipSceneProvider`) prints it, through
+    :func:`_scene_from_clip`'s ``report_label_depth``.
     """
 
     def __init__(self, max_depth: float):
@@ -1130,223 +784,6 @@ class _LabelDepthReport:
                 f"label_depth_zeroed={zeroed}/{valid} ({share:.4f}%) "
                 f"beyond {self.max_depth:g}"
             )
-
-
-class _FromNameTestSet:
-    """A benchmark whose ``from_name`` builds its loader, completed per sample.
-
-    DexYCB's loader -- Panoptic's has the same shape -- leaves three things to
-    its caller, and every loaded sample gets them here, in place:
-
-    * the label-depth cap: depth beyond ``max_depth`` zeroed, strict ``>``, in
-      the loader's own units after its scene transform -- metres x6 on DexYCB
-      (dexycb_multiview_dataset.py:478-486), so the default 24 is 4 m -- as
-      Kubric's loader zeroes its own (kubric_multiview_dataset.py:882) and the
-      clip pool's provider does;
-    * ``sample_views``: the loader records none, so ``scene_from_datapoint``
-      would number the views 0..V-1, while the video axis is stacked in
-      ``views_to_return`` order (:254): each position's camera id is that
-      list's entry;
-    * one line per scene saying how much label depth the cap zeroed, out of
-      the valid (positive) pixels, over every frame the loader loaded
-      (:class:`_LabelDepthReport`).
-    """
-
-    def __init__(self, dataset, *, views: Sequence[int], max_depth: float):
-        self.dataset = dataset
-        self.seq_names = dataset.seq_names
-        self.views = [int(view) for view in views]
-        self.max_depth = float(max_depth)
-        self._report = _LabelDepthReport(self.max_depth)
-
-    def __getitem__(self, index):
-        sample, gotit = self.dataset[index]
-        if not gotit:
-            return sample, gotit
-        depth = sample.videodepth
-        beyond = depth > self.max_depth
-        zeroed = int(beyond.sum())
-        valid = int((depth > 0).sum())
-        depth[beyond] = 0.0
-        sample.sample_views = list(self.views)
-        self._report(str(sample.seq_name), int(sample.video.shape[1]), zeroed, valid)
-        return sample, gotit
-
-
-# (name prefix, parse-time refusal, opener)
-BENCHMARK_DATASETS = (
-    ("kubric-multiview-v3", _kubric_benchmark_refusal, _open_kubric_benchmark),
-    (_DEXYCB_PREFIX, _dexycb_benchmark_refusal, _open_dexycb_benchmark),
-)
-
-
-def benchmark_name_refusal(name: str) -> str | None:
-    """Why ``name`` cannot be a held-out benchmark, or None; imports nothing.
-
-    The parse-time half of the benchmark's checks: what a name alone decides,
-    answerable before the model loads and without MVTracker importable.
-    """
-
-    for prefix, refusal, _ in BENCHMARK_DATASETS:
-        if name.startswith(prefix):
-            return refusal(name)
-    prefixes = [prefix for prefix, _, _ in BENCHMARK_DATASETS]
-    return (
-        f"--eval_benchmark_dataset {name!r} is not a supported benchmark; "
-        f"supported names start with one of {prefixes}"
-    )
-
-
-class BenchmarkSceneProvider:
-    """``StepPlan -> DumpedKubricScene`` for a held-out benchmark's test scenes.
-
-    Built once, before the model loads, so every refusal costs no model load:
-    the name, the dataset's own cameras against ``--val_cameras`` (the
-    window's camera set, a refused resume key), its clip length against
-    ``--val_seq_len``, and -- through the opener -- a missing track cache.
-    The clip rule follows the loader. Kubric's crops every clip to its own
-    ``seq_len``, which must therefore be the window's. DexYCB's loads every
-    frame on disk and its scenes differ in length, so its opener reports
-    ``scene_frames`` instead, and every scene must hold the window: a
-    shorter one is refused, a longer one is scored on its first frames.
-
-    A scene is the benchmark's sample as loaded: no world transform and no
-    column selection, so the scene's tracks and queries are exactly the
-    dataset's, in its order.  The anchors are the training spec's seated
-    held-out slots, resolved strictly (they were checked against the window at
-    parse time).  ``--kubric_max_depth`` caps both depths, as on the held-out
-    path: the labels through the opener, the encoder's input under
-    ``--depth_input`` through ``input_depth_max``.  A scene that fails to load
-    raises: a benchmark scored on a subset of its scenes would not be
-    comparable with MVTracker's figures.
-    """
-
-    def __init__(
-        self,
-        *,
-        dataset_name: str,
-        dataset_root: str,
-        cameras: Sequence[int],
-        seq_len: int,
-        max_depth: float,
-        query_anchor_slots: Sequence[tuple[int, int]],
-        size: int = 512,
-        patch_size: int = 14,
-        input_depth: bool = False,
-        input_camera_vectors: bool = False,
-    ):
-        refusal = benchmark_name_refusal(dataset_name)
-        if refusal is not None:
-            raise ValueError(refusal)
-        opener = next(
-            open_benchmark
-            for prefix, _, open_benchmark in BENCHMARK_DATASETS
-            if dataset_name.startswith(prefix)
-        )
-        self.dataset, self.kwargs = opener(
-            dataset_name, dataset_root, max_depth=max_depth
-        )
-        views = self.kwargs.get("views_to_return")
-        if views is None:
-            raise ValueError(
-                f"--eval_benchmark_dataset {dataset_name!r} fixes no camera set "
-                "(views_to_return is None): the loader would draw the views per "
-                "scene, so the held-out window has no cameras to name"
-            )
-        views = tuple(int(view) for view in views)
-        if views != tuple(int(camera) for camera in cameras):
-            raise ValueError(
-                f"--eval_benchmark_dataset {dataset_name!r} returns cameras "
-                f"{list(views)}, but the held-out window is --val_cameras "
-                f"{list(cameras)}; the window and its anchors are sized by those"
-            )
-        scene_frames = self.kwargs.get("scene_frames")
-        if scene_frames is None:
-            # A loader that crops every clip to its own seq_len (Kubric's).
-            if self.kwargs.get("seq_len") != seq_len:
-                raise ValueError(
-                    f"--eval_benchmark_dataset {dataset_name!r} loads "
-                    f"{self.kwargs.get('seq_len')}-frame clips, but the held-out window "
-                    f"is planned on --val_seq_len {seq_len}"
-                )
-        else:
-            # A loader that loads every frame on disk (DexYCB's): each scene
-            # must seat the window; a longer clip's tail is never scored.
-            short = [
-                (scene_name, frames)
-                for scene_name, frames in scene_frames.items()
-                if frames < seq_len
-            ]
-            if short:
-                raise ValueError(
-                    f"--eval_benchmark_dataset {dataset_name!r} has {len(short)} of "
-                    f"{len(scene_frames)} scenes shorter than the held-out window's "
-                    f"--val_seq_len {seq_len} (first: {short[0][0]!r}, "
-                    f"{short[0][1]} frames); its loader does not crop, and a window "
-                    "past a clip's last frame cannot be seated"
-                )
-        self.dataset_name = dataset_name
-        self.dataset_root = dataset_root
-        self.data_root = str(self.kwargs["data_root"])
-        self.max_depth = float(max_depth)
-        self.cameras = views
-        self.scene_names = [str(name) for name in self.dataset.seq_names]
-        if not self.scene_names:
-            raise ValueError(
-                f"--eval_benchmark_dataset {dataset_name!r} at {self.data_root!r} "
-                "holds no scenes"
-            )
-        self.query_anchor_slots = tuple(
-            (int(view_slot), int(time_slot))
-            for view_slot, time_slot in query_anchor_slots
-        )
-        self.size = size
-        self.patch_size = patch_size
-        self.input_depth_max = self.max_depth if input_depth else None
-        self.input_camera_vectors = input_camera_vectors
-
-    def identity(self) -> dict:
-        """What the eval records about the set it scored.
-
-        One record for every family. ``subset`` is the set's role, "test"
-        for both: Kubric's from_name takes it as an argument, DexYCB's takes
-        none -- MVTracker evaluates on that set and nothing else.
-        """
-
-        return {
-            "dataset": self.dataset_name,
-            "root": str(self.dataset_root),
-            "subset": "test",
-            "data_root": self.data_root,
-            "scene_count": len(self.scene_names),
-            "max_depth": self.max_depth,
-        }
-
-    def __call__(self, plan):
-        from arc.training import scene_from_datapoint
-
-        if plan.seq_name not in self.scene_names:
-            raise SceneProviderError(
-                f"scene {plan.seq_name!r} is not in the benchmark at "
-                f"{self.data_root!r} ({len(self.scene_names)} scenes)"
-            )
-        sample, gotit = self.dataset[self.scene_names.index(plan.seq_name)]
-        if not gotit:
-            raise SceneProviderError(
-                f"benchmark scene {plan.seq_name!r} failed to load"
-            )
-        return scene_from_datapoint(
-            sample,
-            cameras=plan.cameras,
-            times=plan.times,
-            query_anchors=resolve_anchor_slots(
-                self.query_anchor_slots, plan, adaptive=False
-            ),
-            size=self.size,
-            patch_size=self.patch_size,
-            input_depth_max=self.input_depth_max,
-            input_camera_vectors=self.input_camera_vectors,
-        )
 
 
 # The file at a clip set's root recording the rule that wrote it: an object whose
@@ -1384,7 +821,7 @@ class BenchmarkClipSceneProvider:
     ``--min_shared_queries`` guard (a benchmark scores every query it has), the
     anchors resolved strictly (they were checked against the window at parse
     time), and no world transform.  ``--kubric_max_depth`` caps both depths,
-    as on the loader path, in the clip's own units -- traj3d_world's: Kubric
+    as for --val_scenes_file's scenes, in the clip's own units -- traj3d_world's: Kubric
     units, metres x6 on DexYCB, metres x2.5 on Panoptic -- and a line per
     scene says how much the cap zeroed (:class:`_LabelDepthReport`).  A clip
     that fails to read raises :class:`SceneProviderError`, which the held-out
@@ -1486,8 +923,8 @@ class BenchmarkClipSceneProvider:
 
         ``clips`` is the flag's value as given and ``name`` the set directory's
         own; ``protocol`` is ``benchmark.json``, the rule that wrote the set,
-        or None for a set without one.  ``scene_count`` and ``max_depth`` mean
-        what they mean in a loader-built set's record.
+        or None for a set without one.  ``scene_count`` is how many clips the
+        set holds and ``max_depth`` the label-depth cap.
         """
 
         return {

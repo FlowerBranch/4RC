@@ -48,7 +48,7 @@ from arc.training.trainer_state import (
 # on it via pytest.ini, and eval/track is how launch.main() resolves its
 # bare-name track_eval_dense / track_eval imports, the modules stubbed below.
 from eval.track import launch as track_launch
-from test_time_indexing import _GlobalAttnTinyArc, _TinyHubArc, _trainer_patch
+from test_time_indexing import _TinyHubArc, _trainer_patch
 
 
 # Not the tiny fixtures' 4 rows, so a construction kwarg the helper dropped
@@ -74,13 +74,6 @@ class _TableTinyArc(_TinyHubArc):
         super().__init__(freeze="none")
         _with_table(self, max_time_indices)
         self.set_freeze(freeze)
-
-
-class _TableLateGlobalArc(_GlobalAttnTinyArc):
-    def __init__(self, freeze="none", late_global_blocks=None, max_time_indices=4):
-        super().__init__(freeze="none")
-        _with_table(self, max_time_indices)
-        self.set_freeze(freeze, late_global_blocks=late_global_blocks)
 
 
 class _Reached(Exception):
@@ -124,16 +117,6 @@ def _trainable(model):
     }
 
 
-def _record_late_global_blocks(patch, blocks):
-    """Add the one field the trainer's writer never records (a known
-    pre-existing bug: no trainer-written late-global payload loads) to an
-    otherwise real payload."""
-
-    payload = torch.load(patch, map_location="cpu", weights_only=True)
-    payload["late_global_blocks"] = blocks
-    torch.save(payload, patch)
-
-
 def _stub_from_pretrained(monkeypatch, build):
     """Arc.from_pretrained builds ``build(**kwargs)`` and records each call."""
 
@@ -171,21 +154,17 @@ def _depth_patch(directory):
 
 @pytest.mark.parametrize("refine_iters", [1, 4], ids=["K1", "K4"])
 @pytest.mark.parametrize("merge", [False, True], ids=["per-slot", "merged"])
-@pytest.mark.parametrize("freeze", ["temporal_tracking", "temporal_tracking_late_global"])
-def test_the_helper_runs_a_patch_as_trained(tmp_path, monkeypatch, freeze, merge, refine_iters):
+def test_the_helper_runs_a_patch_as_trained(tmp_path, monkeypatch, merge, refine_iters):
     """Metadata, construction kwargs, set_freeze, strict load, forward
     keywords: the whole pipeline, on a patch the trainer's own writer wrote.
     Every trainable tensor must come back under its own name (the fills are
     distinct), the base model must be built once at the patch's table size,
     and the forward keywords must be the patch's, exact types included -- a
     merge read from anywhere but the stored settings, or a count the refiner
-    was frozen against, fails one of the eight cells."""
+    was frozen against, fails one of the four cells."""
 
-    late = freeze == "temporal_tracking_late_global"
-    build = _TableLateGlobalArc if late else _TableTinyArc
-    blocks = {"late_global_blocks": 1} if late else {}
-    trained = build(max_time_indices=_ROWS)
-    trained.set_freeze(freeze, refine=refine_iters > 1, **blocks)
+    trained = _TableTinyArc(max_time_indices=_ROWS)
+    trained.set_freeze("temporal_tracking", refine=refine_iters > 1)
     _fill_distinct(trained)
     patch = _trainer_patch(
         trained,
@@ -193,15 +172,12 @@ def test_the_helper_runs_a_patch_as_trained(tmp_path, monkeypatch, freeze, merge
         merge_synchronized_slots=merge,
         refine_iters=refine_iters,
     )
-    if late:
-        _record_late_global_blocks(patch, 1)
-    calls = _stub_from_pretrained(monkeypatch, build)
+    calls = _stub_from_pretrained(monkeypatch, _TableTinyArc)
 
     model, forward_kwargs = load_temporal_patch_model("hub/4rc", patch, device=_CPU)
 
     assert calls == [("hub/4rc", {"max_time_indices": _ROWS})]
-    assert model.freeze == freeze
-    assert model.late_global_blocks == (1 if late else None)
+    assert model.freeze == "temporal_tracking"
     assert model.motion_decoder.refiner.read_proj.weight.requires_grad is (refine_iters > 1)
     expected, loaded = _trainable(trained), _trainable(model)
     assert loaded.keys() == expected.keys()

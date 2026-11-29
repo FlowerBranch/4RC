@@ -38,7 +38,6 @@ from arc.training import (
     gather_query_anchor_points,
     plan_record,
     query_anchor_errors,
-    read_scene_predictions,
     read_visual_dump,
     visual_geometry,
     write_visual_dump,
@@ -115,9 +114,10 @@ def _dumped(output_dir, scene="0000"):
 
 
 def _bundle(output_dir, scene="0000"):
-    return read_scene_predictions(
+    loaded = np.load(
         Path(output_dir) / "eval" / f"step-{_STEP}" / "pred" / f"{scene}.npz"
     )
+    return {key: loaded[key] for key in loaded.files}
 
 
 def _files(directory) -> dict[str, bytes]:
@@ -830,8 +830,7 @@ _HELD_OUT = {"val_scenes_file": "val.json", "val_data_root": "/held/out/dir"}
     (
         (
             {"eval_visual_scenes": ["0000"], "eval_every": 500},
-            r"needs a held-out set \(--val_scenes_file, --eval_benchmark_dataset "
-            r"or --eval_benchmark_clips\)",
+            r"needs a held-out set \(--val_scenes_file or --eval_benchmark_clips\)",
         ),
         (
             {"eval_visual_scenes": ["0000"], "eval_every": 0, **_HELD_OUT},

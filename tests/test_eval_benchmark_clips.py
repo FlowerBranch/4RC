@@ -1,24 +1,19 @@
-"""--eval_benchmark_clips: a held-out benchmark read from the clip set 4I4 wrote, and its parity check.
+"""--eval_benchmark_clips: a held-out benchmark read from the clip set 4I4 wrote.
 
 The set is a directory of dump-format clips -- the layout the extra pool reads --
 with benchmark.json at its root, read by this repo's clip reader with nothing
 imported from MVTracker. The window takes each clip's views by position and its
 view_ids name the cameras; every clip is scored, in name order, on every query it
-holds. benchmark_clip_parity.py builds each scene both ways, through the loader
-benchmark and through the clip set, and compares them. The clips are the
-in-memory fixture world; the loader benchmarks are test_eval_benchmark.py's and
-test_eval_benchmark_dexycb.py's MVTracker stubs, whose own samples are exported
-here as prepare_clips.py exports MVTracker's.
+holds. The clips are the in-memory fixture world; test_eval_benchmark.py's Kubric
+stub and test_eval_benchmark_dexycb.py's DexYCB world are exported here as
+prepare_clips.py exports MVTracker's samples.
 """
 
 from __future__ import annotations
 
-import copy
-import io
 import json
 import os
 import re
-import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -27,25 +22,28 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from PIL import Image
 
 import arc.training.scene_provider as scene_provider_module
-import benchmark_clip_parity as parity
 import train_temporal_tracking as train_cli
 from arc.training.scene_provider import BenchmarkClipSceneProvider, SceneProviderError
 from scene_fixtures import dump_clip_members, fixture_datapoint, fixture_scene, write_dump_clip
-from test_eval_benchmark import _CACHE, _bundle, _evaluate, _plant_pointmaps
-from test_eval_benchmark import _NAME as _KUBRIC_NAME
-from test_eval_benchmark import _args as _kubric_args
-from test_eval_benchmark import benchmark  # noqa: F401 -- the Kubric stub fixture
-from test_eval_benchmark_dexycb import _NAME as _DEXYCB_NAME
-from test_eval_benchmark_dexycb import _benchmark_lines, _dexycb_datapoint, _write_tree
-from test_eval_benchmark_dexycb import dexycb  # noqa: F401 -- the DexYCB stub fixture
+from test_eval_query_anchors import _SlotRecordingArc
 from test_extra_pool import _assert_same_scene
 from test_manifest_plan import _record, _write_manifest
-from test_trainer_loop import _FakeArc, _loop_args, _plan_only, _plans, _validator_args
+from test_trainer_loop import (
+    _EVAL_ALPHA,
+    _FakeArc,
+    _loop_args,
+    _plan_only,
+    _plans,
+    _validator_args,
+)
 
-_PROTOCOL = {"source": "mvtracker", "dataset": _KUBRIC_NAME, "setting": "kubric-multiview"}
+_PROTOCOL = {
+    "source": "mvtracker",
+    "dataset": "kubric-multiview-v3-views01-cached",
+    "setting": "kubric-multiview",
+}
 
 
 def _clip(directory, name, *, mutate=None, as_zip=False, **world):
@@ -81,16 +79,10 @@ def _open(args):
     return train_cli._open_benchmark(args)
 
 
-def _png(pixels) -> bytes:
-    buffer = io.BytesIO()
-    Image.fromarray(pixels).save(buffer, format="PNG")
-    return buffer.getvalue()
-
-
 def _exported(sample, *, frames, view_ids):
     """``sample`` as prepare_clips.py's mvtracker export writes it: its first
-    ``frames`` frames, uint8 frames, depth as the loader returned it, and the
-    camera ids the loader path numbers its views with."""
+    ``frames`` frames, uint8 frames, depth as the loader returned it, and
+    ``view_ids`` as the camera ids of its views."""
 
     return SimpleNamespace(
         video=sample.video[:, :frames].to(torch.uint8),
@@ -105,40 +97,92 @@ def _exported(sample, *, frames, view_ids):
     )
 
 
-def _write_set(directory, samples, *, frames, view_ids, protocol=None, mutate=None):
+def _write_set(directory, samples, *, frames, view_ids, protocol=None):
     """A clip set: every ``(name, sample)`` exported as a clip directory, and
-    ``protocol`` as benchmark.json; ``mutate(name, members)`` edits a clip first."""
+    ``protocol`` as benchmark.json."""
 
     directory = Path(directory)
     for name, sample in samples:
         members = dump_clip_members(
             _exported(sample, frames=frames, view_ids=view_ids), name=name
         )
-        if mutate is not None:
-            mutate(name, members)
         write_dump_clip(directory, name, members)
     if protocol is not None:
         (directory / "benchmark.json").write_text(json.dumps(protocol))
     return directory
 
 
-def _kubric_set(tmp_path, state, *, names=None, mutate=None):
+def _kubric_sample(state, name):
+    """Scene ``name`` of the Kubric stub ``state`` (test_eval_benchmark.py's
+    ``benchmark``), as MVTracker's Kubric loader returns it: two views of four
+    frames, at the scene's factor."""
+
+    sample = fixture_datapoint(
+        scene_name=name,
+        time_count=4,
+        view_count=2,
+        query_times=state["query_times"][name],
+        invisible=state["invisible"].get(name, ()),
+    )
+    sample.track_upscaling_factor = state["factor"].get(name, 1.0)
+    return sample
+
+
+def _kubric_set(tmp_path, state):
     """The Kubric stub's own samples, exported as its clip set."""
 
-    loader = _open(_kubric_args(tmp_path, state))
-    samples = [
-        (name, loader.dataset[index][0])
-        for index, name in enumerate(loader.scene_names)
-        if names is None or name in names
-    ]
+    samples = [(name, _kubric_sample(state, name)) for name in state["names"]]
     return _write_set(
         tmp_path / "clips",
         samples,
         frames=4,
         view_ids=[0, 1],
         protocol=_PROTOCOL,
-        mutate=mutate,
     )
+
+
+def _plant_pointmaps(monkeypatch, scene):
+    """Identity alignment for the eval, as _cpu_eval_scene plants it."""
+
+    import arc.training.sparse_tracking as sparse_module
+
+    target, _ = sparse_module._metric_pointmap_at_anchor(scene, scene.query_observation_slot)
+    pointmaps = torch.from_numpy(target).float().expand(
+        1, scene.num_observations, *target.shape
+    ).contiguous()
+    monkeypatch.setattr(sparse_module, "_predicted_pointmaps", lambda raw: pointmaps)
+
+
+def _evaluate(directory, held_out, eval_query_anchors=None, model=None, **kwargs):
+    if model is None:
+        scene = held_out.scene_provider(held_out.plans[0])
+        torch.manual_seed(0)
+        model = _SlotRecordingArc(scene.num_observations, *scene.views[0]["img"].shape[-2:])
+    metrics = train_cli.evaluate_held_out(
+        model=model,
+        plans=held_out.plans,
+        scene_provider=held_out.scene_provider,
+        precision="32",
+        huber_delta_m=0.05,
+        step=3,
+        output_dir=directory,
+        query_anchors=["0:0"],
+        confidence_alpha=_EVAL_ALPHA,
+        query_anchor_source="predicted",
+        eval_query_anchors=eval_query_anchors,
+        benchmark=held_out.benchmark,
+        **kwargs,
+    )
+    return metrics, model
+
+
+def _bundle(directory, name):
+    loaded = np.load(Path(directory) / "eval" / "step-3" / "pred" / f"{name}.npz")
+    return {key: loaded[key] for key in loaded.files}
+
+
+def _benchmark_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.startswith("benchmark scene=")]
 
 
 # ------------------------------------------------------------ the parse ---
@@ -147,16 +191,6 @@ def _kubric_set(tmp_path, state, *, names=None, mutate=None):
 @pytest.mark.parametrize(
     "overrides, message",
     [
-        (
-            {
-                "eval_benchmark_dataset": "kubric-multiview-v3-views0123-cached",
-                "eval_benchmark_root": "/bench",
-            },
-            "--eval_benchmark_clips cannot be combined with "
-            "--eval_benchmark_dataset or --eval_benchmark_root",
-        ),
-        ({"eval_benchmark_dataset": "kubric-multiview-v3-views0123-cached"}, "cannot be combined"),
-        ({"eval_benchmark_root": "/bench"}, "cannot be combined"),
         ({"eval_every": 0}, "--eval_benchmark_clips needs a nonzero --eval_every"),
         # Given, even empty: refused as a clip set would be.
         (
@@ -164,7 +198,7 @@ def _kubric_set(tmp_path, state, *, names=None, mutate=None):
             "--eval_benchmark_clips needs a nonzero --eval_every",
         ),
     ],
-    ids=["both_loader_flags", "dataset", "root", "eval_off", "empty_eval_off"],
+    ids=["eval_off", "empty_eval_off"],
 )
 def test_the_clip_flag_is_refused_at_parse_time(tmp_path, overrides, message):
     args = _validator_args(
@@ -189,8 +223,6 @@ def test_the_clip_set_is_a_held_out_set_of_its_own(tmp_path):
     train_cli._validate_args(args)
     assert train_cli._has_held_out(args)
     assert len(train_cli._eval_anchor_spec(args)) == 47
-    for alias in ("oracle_query_anchor", "ground_truth_query_anchor"):
-        train_cli._validate_args(_validator_args(tmp_path, **base, **{alias: True}))
     with pytest.raises(ValueError, match="time slot 12 does not fit the held-out window"):
         train_cli._validate_args(_validator_args(tmp_path, **base, query_anchors=["0:12"]))
 
@@ -666,58 +698,6 @@ def test_every_query_is_written_in_clip_order(tmp_path, monkeypatch):
     }
 
 
-@pytest.mark.parametrize("extra", [False, True], ids=["seated", "all"])
-def test_the_clip_sets_eval_is_the_loader_benchmarks(tmp_path, monkeypatch, benchmark, extra):
-    """The Kubric stub's own samples, scored through its loader and through
-    their exported clip set: every bundle array and every figure the same, the
-    benchmark's identity aside -- with the extra anchors' forward B too."""
-
-    clips = _kubric_set(tmp_path, benchmark)
-    runs = {
-        "loader": _kubric_args(tmp_path, benchmark),
-        "clips": _args(tmp_path, clips),
-    }
-    held_outs = {
-        side: train_cli._held_out_set(args, object(), _open(args)) for side, args in runs.items()
-    }
-    _plant_pointmaps(
-        monkeypatch, held_outs["loader"].scene_provider(held_outs["loader"].plans[0])
-    )
-    spec = (
-        train_cli._eval_anchor_spec(_args(tmp_path, clips, eval_query_anchors=["all"]))
-        if extra
-        else None
-    )
-
-    metrics = {
-        side: _evaluate(tmp_path / side, held_out, spec)[0]
-        for side, held_out in held_outs.items()
-    }
-
-    for name in ("1", "2"):
-        loaded = _bundle(tmp_path / "loader", name)
-        read = _bundle(tmp_path / "clips", name)
-        assert loaded.keys() == read.keys()
-        for key in loaded:
-            assert loaded[key].dtype == read[key].dtype, key
-            assert np.array_equal(loaded[key], read[key], equal_nan=loaded[key].dtype.kind == "f"), key
-
-    def without_identity(record):
-        kept = dict(record)
-        kept["eval_benchmark"] = {
-            key: value
-            for key, value in record["eval_benchmark"].items()
-            if key in ("scene_count", "max_depth", "window", "per_scene")
-        }
-        return kept
-
-    assert json.dumps(without_identity(metrics["clips"])) == json.dumps(
-        without_identity(metrics["loader"])
-    )
-    assert metrics["clips"]["eval_benchmark"]["protocol"] == _PROTOCOL
-    assert metrics["clips"]["eval_benchmark"]["name"] == "clips"
-
-
 def test_extra_anchors_on_a_clip_set_are_its_cameras_not_its_positions(tmp_path, monkeypatch):
     """--eval_query_anchors resolves its slots on the scene's camera ids: on
     positions, slot 1:0 would be camera 1 again -- the seated anchor -- and
@@ -740,296 +720,3 @@ def test_extra_anchors_on_a_clip_set_are_its_cameras_not_its_positions(tmp_path,
         "0": 1,
         "2": 2,
     }
-
-
-# ------------------------------------------------------------ the parity ---
-
-
-def _parity(*argv):
-    return parity.main([str(item) for item in argv])
-
-
-def _kubric_parity(state, clips, *extra):
-    return _parity(
-        "--eval_benchmark_dataset",
-        _KUBRIC_NAME,
-        "--eval_benchmark_root",
-        state["root"],
-        "--eval_benchmark_clips",
-        clips,
-        "--val_cameras",
-        "0",
-        "1",
-        "--val_seq_len",
-        "4",
-        "--size",
-        "56",
-        *extra,
-    )
-
-
-def _scene_lines(text: str) -> list[str]:
-    return [line for line in text.splitlines() if line.startswith("parity scene=")]
-
-
-def test_the_parity_flags_are_the_trainers_own():
-    trainer = train_cli.build_arg_parser()._option_string_actions
-    ours = parity.build_parser()._option_string_actions
-    for flag in parity.WINDOW_FLAGS:
-        mine, theirs = ours[flag], trainer[flag]
-        assert type(mine) is type(theirs), flag
-        assert (mine.dest, mine.default, mine.type, mine.nargs, mine.const) == (
-            theirs.dest,
-            theirs.default,
-            theirs.type,
-            theirs.nargs,
-            theirs.const,
-        ), flag
-
-
-def test_the_comparator_reads_the_fields_no_clip_edit_reaches_alone(monkeypatch):
-    """depth0, the observations and the correspondences follow from fields
-    compared before them -- build_scene holds depth0 to depth[:, 0], and the
-    rest are derived -- so no edit to a clip changes one of them alone. Each
-    is pinned on two identical scenes with that one field made to differ."""
-
-    def scene():
-        return fixture_scene(
-            cameras=(0, 1), times=(0, 2), size=56, time_count=4, query_times=(0, 1, 2)
-        )
-
-    expected, actual = scene(), scene()
-    assert parity.first_difference(expected, actual) is None
-
-    depth0 = actual.depth0.clone()
-    depth0[1, 0, 3, 4] += 0.5
-    assert parity.first_difference(expected, replace(actual, depth0=depth0)) == (
-        "depth0",
-        "max |diff| 0.5, 1 of 6272 elements differ",
-    )
-
-    observations = list(actual.observations)
-    transform = observations[2].image_transform
-    observations[2] = replace(
-        observations[2], image_transform=replace(transform, crop_top=transform.crop_top + 1)
-    )
-    field, _ = parity.first_difference(expected, replace(actual, observations=tuple(observations)))
-    assert field == "observations[2].image_transform"
-
-    build = parity.build_anchor_correspondences
-
-    def tampered(*, correspondences=None, eligibility=None):
-        def tamper(target):
-            built, record = build(target)
-            if target is actual:
-                if correspondences is not None:
-                    built = correspondences(built)
-                if eligibility is not None:
-                    record = eligibility(copy.deepcopy(record))
-            return built, record
-
-        return tamper
-
-    monkeypatch.setattr(
-        parity,
-        "build_anchor_correspondences",
-        tampered(correspondences=lambda built: replace(built, query_slots=built.query_slots + 1)),
-    )
-    assert parity.first_difference(expected, actual)[0] == "correspondences.query_slots"
-
-    def bump(record):
-        record["per_anchor"][0]["eligible"] += 1
-        return record
-
-    monkeypatch.setattr(parity, "build_anchor_correspondences", tampered(eligibility=bump))
-    field, detail = parity.first_difference(expected, actual)
-    assert field == "eligibility.per_anchor[0].eligible" and "(|diff| 1)" in detail
-
-
-def test_parity_passes_a_set_exported_from_the_loaders_own_samples(tmp_path, capsys, benchmark):
-    clips = _kubric_set(tmp_path, benchmark)
-
-    assert _kubric_parity(benchmark, clips, "--depth_input", "--camera_input") == 0
-
-    out = capsys.readouterr().out
-    assert _scene_lines(out) == [
-        "parity scene=1 PASS frames=4/4",
-        "parity scene=2 PASS frames=4/4",
-    ]
-    assert out.splitlines()[-1] == "parity: 2 of 2 scenes identical, 0 failed"
-    assert "parity window: 2 cameras x times [0, 2] (bound window), anchors ['0:0']" in out
-    assert json.dumps(_PROTOCOL) in out
-
-
-def _edit_meta(key, edit, *, scene="1"):
-    def mutate(name, members):
-        if name == scene:
-            array = np.array(members["meta"][key], copy=True)
-            edit(array)
-            members["meta"][key] = array
-
-    return mutate
-
-
-def _edit_depth(edit):
-    def mutate(name, members):
-        if name == "1":
-            edit(members["depth"])
-
-    return mutate
-
-
-def _repaint(member):
-    def mutate(name, members):
-        if name == "1":
-            pixels = np.asarray(Image.open(io.BytesIO(members["frames"][member]))).copy()
-            pixels[7, 9, 0] += 1
-            members["frames"][member] = _png(pixels)
-
-    return mutate
-
-
-def _flip(array, index):
-    array[index] = not array[index]
-
-
-CHANGES = [
-    ("visibility", _edit_meta("visibility", lambda a: _flip(a, (0, 2, 0)))),
-    ("extrinsics_world_to_camera", _edit_meta("extrs", lambda a: a.__setitem__((1, 0, 0, 3), a[1, 0, 0, 3] + 0.25))),
-    ("views[3].img", _repaint("view_1/0002.png")),
-    ("depth", _edit_depth(lambda d: d.__setitem__((0, 2, 0, 5, 5), d[0, 2, 0, 5, 5] + 0.5))),
-    ("track_upscaling_factor", _edit_meta("track_upscaling_factor", lambda a: a.__setitem__((), 2.5))),
-    # Scene 1's track 1 starts at frame 1, outside the window, where its
-    # fallback row reads the trajectory: nudged within check_clip's tolerance.
-    ("trajectories_world", _edit_meta("traj3d_world", lambda a: a.__setitem__((1, 1, 0), a[1, 1, 0] + 5e-6))),
-]
-
-
-@pytest.mark.parametrize("field, mutate", CHANGES, ids=[field for field, _ in CHANGES])
-def test_a_one_element_change_fails_naming_the_field(tmp_path, capsys, benchmark, field, mutate):
-    clips = _kubric_set(tmp_path, benchmark, mutate=mutate)
-
-    assert _kubric_parity(benchmark, clips) == 1
-
-    out = capsys.readouterr().out
-    lines = _scene_lines(out)
-    assert lines[0].startswith(f"parity scene=1 FAIL {field}: "), lines[0]
-    assert "|diff| " in lines[0] and lines[0].endswith("(frames=4/4)"), lines[0]
-    assert lines[1] == "parity scene=2 PASS frames=4/4"
-    assert out.splitlines()[-1] == "parity: 1 of 2 scenes identical, 1 failed"
-
-
-def test_a_change_the_eval_never_reads_still_passes(tmp_path, capsys, benchmark):
-    """Visibility at frame 1, between the window's times 0 and 2."""
-
-    clips = _kubric_set(
-        tmp_path, benchmark, mutate=_edit_meta("visibility", lambda a: _flip(a, (0, 1, 0)))
-    )
-
-    assert _kubric_parity(benchmark, clips) == 0
-    assert _scene_lines(capsys.readouterr().out) == [
-        "parity scene=1 PASS frames=4/4",
-        "parity scene=2 PASS frames=4/4",
-    ]
-
-
-def test_parity_compares_a_longer_loader_clip_on_what_the_eval_reads(tmp_path, capsys, dexycb):
-    """DexYCB's 25-frame scenes against their 24-frame export, here 5 against 4,
-    with depth beyond the cap in both: each side zeroes it on its own."""
-
-    shutil.rmtree(dexycb["data_root"])
-    _write_tree(dexycb["data_root"], {"s01": 4, "s02": 5})
-
-    def sample(name):
-        loaded = _dexycb_datapoint(name, time_count=5 if name == "s02" else 4)
-        loaded.videodepth[0, 0, 0, 10, 10] = 24.0
-        loaded.videodepth[0, 2, 0, 10, 11] = 30.0
-        return loaded
-
-    dexycb["sample"] = sample
-    clips = _write_set(
-        tmp_path / "clips",
-        [(name, sample(name)) for name in ("s01", "s02")],
-        frames=4,
-        view_ids=[0, 1, 2, 3],
-    )
-
-    status = _parity(
-        "--eval_benchmark_dataset",
-        _DEXYCB_NAME,
-        "--eval_benchmark_root",
-        dexycb["root"],
-        "--eval_benchmark_clips",
-        clips,
-        "--val_cameras",
-        "0",
-        "1",
-        "2",
-        "3",
-        "--val_seq_len",
-        "4",
-        "--size",
-        "56",
-    )
-
-    assert status == 0
-    assert _scene_lines(capsys.readouterr().out) == [
-        "parity scene=s01 PASS frames=4/4",
-        "parity scene=s02 PASS frames=5/4",
-    ]
-
-
-def test_parity_fails_a_scene_on_one_side_only_or_one_that_does_not_load(
-    tmp_path, capsys, benchmark
-):
-    loader = _open(_kubric_args(tmp_path, benchmark))
-    stray = loader.dataset[0][0]
-    clips = _kubric_set(tmp_path, benchmark, names={"2"})
-    _write_set(clips, [("9", stray)], frames=4, view_ids=[0, 1])
-
-    assert _kubric_parity(benchmark, clips) == 1
-    out = capsys.readouterr().out
-    assert _scene_lines(out) == [
-        "parity scene=1 FAIL scene: in the loader's set, not in the clip set",
-        "parity scene=9 FAIL scene: in the clip set, not in the loader's",
-        "parity scene=2 PASS frames=4/4",
-    ]
-    assert out.splitlines()[-1] == "parity: 1 of 3 scenes identical, 2 failed"
-
-    shutil.rmtree(clips)
-    clips = _kubric_set(tmp_path, benchmark)
-    benchmark["gotit"] = False
-    assert _kubric_parity(benchmark, clips) == 1
-    assert _scene_lines(capsys.readouterr().out) == [
-        "parity scene=1 FAIL load (loader): SceneProviderError: benchmark scene '1' failed to load",
-        "parity scene=2 FAIL load (loader): SceneProviderError: benchmark scene '2' failed to load",
-    ]
-
-
-def test_parity_reports_another_order_and_matches_by_name(tmp_path, capsys, benchmark):
-    benchmark["names"][:] = ["2", "10", "1"]
-    benchmark["query_times"]["10"] = (0, 0, 0)
-    cache = benchmark["root"] / "kubric-multiview" / "test" / "10" / "cache"
-    cache.mkdir(parents=True)
-    (cache / f"{_CACHE}.npz").write_bytes(b"cached")
-    clips = _kubric_set(tmp_path, benchmark)
-
-    assert _kubric_parity(benchmark, clips) == 0
-
-    out = capsys.readouterr().out
-    assert (
-        "parity order: the clip set lists the shared scenes in another order "
-        "(scene:loader->clips) 2:0->2 10:1->1 1:2->0"
-    ) in out
-    assert _scene_lines(out) == [
-        "parity scene=2 PASS frames=4/4",
-        "parity scene=10 PASS frames=4/4",
-        "parity scene=1 PASS frames=4/4",
-    ]
-
-
-def test_an_opening_refusal_reaches_the_parity_command_line(tmp_path, capsys, benchmark):
-    with pytest.raises(SystemExit) as exit_info:
-        _kubric_parity(benchmark, tmp_path / "absent")
-    assert exit_info.value.code == 2
-    assert "--eval_benchmark_clips" in capsys.readouterr().err

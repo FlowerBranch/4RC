@@ -1,8 +1,8 @@
 """Turn one MVTracker manifest record into a concrete 4RC window selection.
 
 This is the replay's decision layer and nothing else: it reads a record, decides
-which cameras, which frames and which tracks that step should use, and returns a
-plan.  It loads no scene, imports no torch and touches no filesystem beyond the
+which cameras and which frames that step should use, and returns a plan.  It
+loads no scene, imports no torch and touches no filesystem beyond the
 manifest itself, which is what lets the whole of it be tested on CPU against
 hand-written records -- and what keeps it independent of the still-open question
 of whether scenes arrive from the live dataset or through the dumper.
@@ -12,9 +12,10 @@ Three properties of the schema shape the code, all of them documented in
 
 * ``track_indices`` **may repeat**, deliberately -- the loader draws from a
   "dynamic" and a "very dynamic" pool, the second a subset of the first.  A
-  repeat is a second independent column with its own query timestep, so tracks
-  are carried positionally and a ``set`` never touches them.  Keying by id here
-  would silently drop query points and nothing downstream could tell.
+  repeat is a second independent column with its own query timestep.  No step
+  reads the draw (every step supervises the scene's whole eligible pool), but
+  the plan carries it positionally, duplicates intact, so the plan report's
+  ``recorded_tracks_per_step`` and ``duplicate_track_ids`` count it as recorded.
 * ``data_root`` is per **row**, not per run.  A run's static-pretraining epoch
   draws from four other datasets, and those rows are perfectly replayable rows
   that this trainer simply does not want; only a *null* ``data_root`` is
@@ -88,10 +89,8 @@ class StepPlan:
     def duplicate_track_count(self) -> int:
         """How many ``track_indices`` entries repeat an earlier one.
 
-        Non-zero is normal and expected. It is reported so that a positional
-        selection and a set-based one are distinguishable by a number in the
-        run's own artifacts, rather than by noticing missing supervision weeks
-        later.
+        Non-zero is normal and expected. It describes the recorded draw only:
+        no step reads ``track_indices``.
         """
 
         return len(self.track_indices) - len(set(self.track_indices))
@@ -321,9 +320,8 @@ def plan_record(
         max_time_indices=max_time_indices,
     )
 
-    # Positional, order-preserving, duplicates intact. See the module docstring:
-    # a repeated id is a second column with its own query timestep, and a set
-    # here would drop it without a trace.
+    # Positional, order-preserving, duplicates intact, so the plan report counts
+    # the draw as recorded. No step reads it; see the module docstring.
     track_indices = tuple(int(value) for value in record["track_indices"])
 
     return StepPlan(

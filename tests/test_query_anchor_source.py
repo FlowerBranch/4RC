@@ -7,7 +7,7 @@ the reading is what measures that. ``train_step`` therefore gathers its anchor
 from ``query_anchor_source`` and composes it in the frame the gather returns,
 exactly as the held-out eval already did for its two ground-truth readings;
 the eval scores on the training source unless ``--eval_query_anchor_source``
-(or one of its two aliases) says otherwise.
+says otherwise.
 
 Every source test runs on the SCALED two-anchor window. On the identity gauge
 the fitted Sim(3) is the identity to ~1e-10, so a world-frame anchor composed
@@ -529,21 +529,23 @@ def _no_op_step(handed):
     "flags, scored",
     (
         ({"query_anchor_source": "gt_depth"}, "gt_depth"),
-        ({"query_anchor_source": "gt_depth", "oracle_query_anchor": True}, "query_position"),
+        (
+            {"query_anchor_source": "gt_depth", "eval_query_anchor_source": "query_position"},
+            "query_position",
+        ),
         (
             {"query_anchor_source": "query_position", "eval_query_anchor_source": "predicted"},
             "predicted",
         ),
     ),
-    ids=("follows_training", "alias_overrides", "canonical_overrides"),
+    ids=("follows_training", "overrides_to_ground_truth", "overrides_to_predicted"),
 )
 def test_run_training_threads_the_training_source_and_the_resolved_eval_source(
     tmp_path, monkeypatch, flags, scored
 ):
     """The loop hands every step the run's training source and the held-out
     eval the resolved one -- the training source unless an eval flag
-    overrides it -- and the written metrics name both, with the two booleans
-    derived from the eval's reading alone."""
+    overrides it -- and the written metrics name both."""
 
     scene = _two_anchor_scene(monkeypatch)
     height, width = scene.views[0]["img"].shape[-2:]
@@ -578,8 +580,6 @@ def test_run_training_threads_the_training_source_and_the_resolved_eval_source(
     written = json.loads((tmp_path / "eval" / "step-4" / "metrics.json").read_text())
     assert written["query_anchor_source"] == flags["query_anchor_source"]
     assert written["eval_query_anchor_source"] == scored
-    assert written["oracle_query_anchor"] is (scored == "query_position")
-    assert written["ground_truth_query_anchor"] is (scored == "gt_depth")
 
 
 def test_the_trainer_wires_both_anchor_sources_into_the_step_and_the_eval():
@@ -662,11 +662,9 @@ def _parsed(*argv):
 
 @pytest.mark.parametrize("trained", QUERY_ANCHOR_SOURCES)
 def test_the_eval_source_follows_the_training_source_unless_overridden(trained):
-    """Through the real parser: no eval flag scores on the training source;
-    the canonical flag and each alias select their reading; an alias beside a
-    canonical flag naming the same reading is one request said twice. A
-    second validation pass over the same namespace accepts what the first
-    produced, and resolves the same."""
+    """Through the real parser: no eval flag scores on the training source,
+    and the flag selects its reading. A second validation pass over the same
+    namespace accepts what the first produced, and resolves the same."""
 
     args = _parsed("--query_anchor_source", trained, *_HELD_OUT)
     assert train_cli._eval_query_anchor_source(args) == trained
@@ -674,55 +672,11 @@ def test_the_eval_source_follows_the_training_source_unless_overridden(trained):
         (("--eval_query_anchor_source", "predicted"), "predicted"),
         (("--eval_query_anchor_source", "query_position"), "query_position"),
         (("--eval_query_anchor_source", "gt_depth"), "gt_depth"),
-        (("--oracle_query_anchor",), "query_position"),
-        (("--ground_truth_query_anchor",), "gt_depth"),
-        (("--oracle_query_anchor", "--eval_query_anchor_source", "query_position"), "query_position"),
-        (("--ground_truth_query_anchor", "--eval_query_anchor_source", "gt_depth"), "gt_depth"),
     ):
         args = _parsed("--query_anchor_source", trained, *_HELD_OUT, *argv)
         assert train_cli._eval_query_anchor_source(args) == expected, argv
         train_cli._validate_args(args)
         assert train_cli._eval_query_anchor_source(args) == expected, argv
-
-
-@pytest.mark.parametrize(
-    "argv, message",
-    (
-        (
-            ("--oracle_query_anchor", "--eval_query_anchor_source", "predicted"),
-            "--oracle_query_anchor (--eval_query_anchor_source query_position) cannot "
-            "be combined with --eval_query_anchor_source predicted",
-        ),
-        (
-            ("--oracle_query_anchor", "--eval_query_anchor_source", "gt_depth"),
-            "--oracle_query_anchor (--eval_query_anchor_source query_position) cannot "
-            "be combined with --eval_query_anchor_source gt_depth",
-        ),
-        (
-            ("--ground_truth_query_anchor", "--eval_query_anchor_source", "predicted"),
-            "--ground_truth_query_anchor (--eval_query_anchor_source gt_depth) cannot "
-            "be combined with --eval_query_anchor_source predicted",
-        ),
-        (
-            ("--ground_truth_query_anchor", "--eval_query_anchor_source", "query_position"),
-            "--ground_truth_query_anchor (--eval_query_anchor_source gt_depth) cannot "
-            "be combined with --eval_query_anchor_source query_position",
-        ),
-        (
-            ("--oracle_query_anchor", "--ground_truth_query_anchor"),
-            "--oracle_query_anchor cannot be combined with --ground_truth_query_anchor",
-        ),
-    ),
-)
-def test_two_spellings_of_different_eval_anchors_are_refused_at_parse_time(argv, message):
-    """One eval writes one curve, so two flags naming different readings are
-    refused before anything loads, by name."""
-
-    args = train_cli.build_arg_parser().parse_args(
-        ["--manifest", "m.jsonl", *_HELD_OUT, *argv]
-    )
-    with pytest.raises(ValueError, match=re.escape(message)):
-        train_cli._validate_args(args)
 
 
 def test_the_eval_anchor_flag_needs_a_held_out_set_and_the_training_flag_does_not():
@@ -735,8 +689,7 @@ def test_the_eval_anchor_flag_needs_a_held_out_set_and_the_training_flag_does_no
         ValueError,
         match=(
             r"--eval_query_anchor_source needs a held-out set "
-            r"\(--val_scenes_file, --eval_benchmark_dataset or "
-            r"--eval_benchmark_clips\)"
+            r"\(--val_scenes_file or --eval_benchmark_clips\)"
         ),
     ):
         train_cli._validate_args(
@@ -748,21 +701,19 @@ def test_the_eval_anchor_flag_needs_a_held_out_set_and_the_training_flag_does_no
         )
 
 
-def test_the_plan_summary_records_both_sources_and_derives_the_booleans(tmp_path):
-    """run_summary.json names the training source and the eval's reading, and
-    keeps the two booleans its readers predate the names by, derived from the
-    eval's reading alone: a ground-truth-trained run scored on another
-    reading reports that reading. Without a held-out set the eval reading is
-    None, like realized_val_query_anchors, and both booleans are False -- a
-    --val_data_root alone included, which the validator accepts and which
-    seats no held-out eval."""
+def test_the_plan_summary_records_both_sources(tmp_path):
+    """run_summary.json names the training source and the eval's reading: a
+    ground-truth-trained run scored on another reading reports that reading.
+    Without a held-out set the eval reading is None, like
+    realized_val_query_anchors -- a --val_data_root alone included, which the
+    validator accepts and which seats no held-out eval."""
 
     tally = SimpleNamespace(
         planned=[], skipped=[], skip_counts={}, considered=0, threshold_skip_fraction=0.0
     )
     held_out = {"val_scenes_file": "val.json", "val_data_root": "/held/out"}
     for overrides, trained, scored in (
-        ({"query_anchor_source": "gt_depth", "oracle_query_anchor": True, **held_out}, "gt_depth", "query_position"),
+        ({"query_anchor_source": "gt_depth", "eval_query_anchor_source": "query_position", **held_out}, "gt_depth", "query_position"),
         ({"query_anchor_source": "gt_depth", **held_out}, "gt_depth", "gt_depth"),
         (
             {"query_anchor_source": "query_position", "eval_query_anchor_source": "predicted", **held_out},
@@ -777,8 +728,6 @@ def test_the_plan_summary_records_both_sources_and_derives_the_booleans(tmp_path
         settings = train_cli._plan_summary(tally, args)["settings"]
         assert settings["query_anchor_source"] == trained, overrides
         assert settings["eval_query_anchor_source"] == scored, overrides
-        assert settings["oracle_query_anchor"] is (scored == "query_position"), overrides
-        assert settings["ground_truth_query_anchor"] is (scored == "gt_depth"), overrides
 
 
 # ----------------------------------------------------------------- resume ---

@@ -67,7 +67,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -96,7 +96,6 @@ from arc.training.manifest_plan import (
     select_times,
 )
 from arc.training.runtime import (
-    TIME_EMBEDDING_KEY,
     accumulate_weighted,
     anchor_confidence_counts,
     anchor_sample_counts,
@@ -142,7 +141,6 @@ from arc.training.scene_sampler import (
 )
 from arc.training.scene_provider import (
     SceneProviderError,
-    benchmark_name_refusal,
     resolve_anchor_slots,
 )
 from arc.training.schedule import (
@@ -335,8 +333,6 @@ def scene_skip_cause(error: Exception) -> str:
         return "scene_absent"
     if "eligible tracks" in text:
         return "pool_too_small"
-    if "nothing to supervise" in text:
-        return "no_recorded_tracks_present"
     return "other"
 
 
@@ -1375,19 +1371,16 @@ def evaluate_held_out(
     label a ground-truth-trained curve ``"predicted"``.
 
     ``eval_query_anchor_source`` is the anchor THIS eval composes the tracks
-    on.  The run hands it ``--eval_query_anchor_source``, one of that flag's
-    aliases, or by default its own training source (see
-    ``_eval_query_anchor_source``), so a model is scored on the anchor it
-    trained against unless the flags say otherwise; this function anchors at
-    exactly what it is handed.  The same anchors feed both arms and the
-    written bundle, so under a ground-truth reading ``pred`` moves and nothing
-    else does -- ``query_points`` was ground truth already.  On a head trained
-    against its own anchor, either ground-truth reading measures how much the
-    head depends on that anchor, not what correct geometry buys; training
-    against the reading is what measures that.  Recorded in the metrics by
-    name, and for the readers that predate the name as
-    ``oracle_query_anchor`` / ``ground_truth_query_anchor``: true when the eval
-    scored on ``"query_position"`` / ``"gt_depth"``.
+    on.  The run hands it ``--eval_query_anchor_source``, or by default its
+    own training source (see ``_eval_query_anchor_source``), so a model is
+    scored on the anchor it trained against unless the flag says otherwise;
+    this function anchors at exactly what it is handed.  The same anchors feed
+    both arms and the written bundle, so under a ground-truth reading ``pred``
+    moves and nothing else does -- ``query_points`` was ground truth already.
+    On a head trained against its own anchor, either ground-truth reading
+    measures how much the head depends on that anchor, not what correct
+    geometry buys; training against the reading is what measures that.
+    Recorded in the metrics by name.
 
     ``refine_iters`` is the run's own count, threaded so the held-out forward
     runs the SAME unrolled refinement the step trains -- MVTracker scores at
@@ -1955,17 +1948,6 @@ def evaluate_held_out(
     metrics = {
         "step": step,
         "query_anchors": list(query_anchors),
-        # Whether the tracks were anchored at the query point's true position
-        # (eval source "query_position") rather than at the model's
-        # reconstruction. Kept beside query_anchors for the readers that
-        # predate eval_query_anchor_source, appended below, which names the
-        # reading.
-        "oracle_query_anchor": eval_query_anchor_source == "query_position",
-        # Its sibling: ground-truth depth sampled at the anchor pixel (eval
-        # source "gt_depth"), what MVTracker actually receives. On a head
-        # trained against its own anchor, either reading measures how much the
-        # head depends on that anchor, not what correct geometry buys.
-        "ground_truth_query_anchor": eval_query_anchor_source == "gt_depth",
         "scenes": len(per_scene),
         "position_loss": sum(losses) / len(losses) if losses else None,
         # Per refinement pass, meaned over the scored scenes: entry k is the
@@ -2023,8 +2005,7 @@ def evaluate_held_out(
         **_readout_aggregates(per_scene, scene_anchor_errors),
         # Last, for the same reason: the anchor the run trained against and
         # the one this eval scored on. A curve trained against a ground-truth
-        # anchor measures a different model from one trained against its own,
-        # and the two booleans above name only the eval's reading.
+        # anchor measures a different model from one trained against its own.
         "query_anchor_source": query_anchor_source,
         "eval_query_anchor_source": eval_query_anchor_source,
         # After those, for the same reason. The anchors this eval seated --
@@ -3305,15 +3286,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Which parameters train: temporal_tracking (the time table, motion "
             "decoder and track head), temporal_tracking_global_attention (plus "
-            "the encoder's global-attention blocks), temporal_tracking_late_global "
-            "(plus the last --late_global_blocks of them), or "
+            "the encoder's global-attention blocks), or "
             "temporal_tracking_global_attention_geometry (the global-attention "
             "set plus DualDPT's depth path and CameraDec without its fov head, "
             "trained by --point_weight alone: the two flags require each "
             "other) (default: %(default)s)"
         ),
     )
-    training.add_argument("--late_global_blocks", type=int, default=None)
     training.add_argument(
         "--precision", choices=("32", "16-mixed", "bf16-mixed"), default="bf16-mixed"
     )
@@ -3423,29 +3402,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     training.add_argument(
-        "--honour_recorded_tracks",
-        action="store_true",
-        help=(
-            "Supervise only the tracks a record names, instead of every eligible "
-            "track in the scene. Off by default because it cannot be honoured: "
-            "two loads of one scene share about a fifth of their track ids "
-            "(jaccard 0.256 and 0.219 over two runs), and the eligible pool -- "
-            "itself redrawn each load -- holds 71-81%% of any draw, since both "
-            "are rebuilt from post-crop visibility and the crop is never "
-            "recorded. Missing ids are counted, not fatal -- unless a record "
-            "shares nothing at all with the pool, which skips the step"
-        ),
-    )
-    training.add_argument(
         "--kubric_max_depth",
         type=float,
         default=24.0,
         help=(
             "Depth beyond which the loader marks depth invalid, in the scene's "
-            "stored units rather than metres: Kubric units, and on the DexYCB "
-            "benchmark metres x6, so 24 is 4 m there; on an "
-            "--eval_benchmark_clips set, its traj3d_world's units (Panoptic's "
-            "are metres x2.5, so 24 is 9.6 m). Mirrors the "
+            "stored units rather than metres: Kubric units; on an "
+            "--eval_benchmark_clips set, its traj3d_world's units (DexYCB's "
+            "are metres x6, so 24 is 4 m; Panoptic's are metres x2.5, so 24 "
+            "is 9.6 m). Mirrors the "
             "paired run's configs/train.yaml datasets.train.kubric_max_depth; "
             "MVTracker's loader defaults to 1000 whenever it is built without "
             "training args, which is every replay, and the difference is silent "
@@ -3500,10 +3465,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "--observation_budget and --max_time_indices, exactly as a manifest "
             "row's seq_len caps a training step. Loader configuration rather "
             "than scene data -- MVTracker's Kubric loader crops every evaluation "
-            "clip to this; the DexYCB benchmark's loader and an "
-            "--eval_benchmark_clips set crop nothing, so each of their scenes "
-            "must hold at least this many frames and is scored on its first "
-            "ones -- so the window is decided at parse time and under "
+            "clip to this; an --eval_benchmark_clips set crops nothing, so "
+            "each of its scenes must hold at least this many frames and is "
+            "scored on its first ones -- so the window is decided at parse "
+            "time and under "
             "--plan_only (default: %(default)s)"
         ),
     )
@@ -3524,33 +3489,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "base_ratio readouts keep measuring the model's own anchor "
             "whatever this says. Changes no gradient and is not stored in the "
             "checkpoint, so a resume may switch it freely; the eval's "
-            "metrics.json and run_summary.json record it. "
-            "--oracle_query_anchor and --ground_truth_query_anchor are its "
-            "aliases. Needs a held-out set (--val_scenes_file, "
-            "--eval_benchmark_dataset or --eval_benchmark_clips)"
-        ),
-    )
-    evaluation.add_argument(
-        "--oracle_query_anchor",
-        action="store_true",
-        help=(
-            "Alias for --eval_query_anchor_source query_position, kept so "
-            "recorded commands still run. Needs a held-out set "
-            "(--val_scenes_file, --eval_benchmark_dataset or "
-            "--eval_benchmark_clips), and cannot "
-            "be combined with --ground_truth_query_anchor or with an "
-            "--eval_query_anchor_source that names another source"
-        ),
-    )
-    evaluation.add_argument(
-        "--ground_truth_query_anchor",
-        action="store_true",
-        help=(
-            "Alias for --eval_query_anchor_source gt_depth, kept so recorded "
-            "commands still run. Needs a held-out set (--val_scenes_file, "
-            "--eval_benchmark_dataset or --eval_benchmark_clips), and cannot be "
-            "combined with --oracle_query_anchor or with an "
-            "--eval_query_anchor_source that names another source"
+            "metrics.json and run_summary.json record it. Needs a held-out "
+            "set (--val_scenes_file or --eval_benchmark_clips)"
         ),
     )
     evaluation.add_argument(
@@ -3569,8 +3509,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "so the disk cost multiplies: a 20000-step run at --eval_every 500 "
             "writes each scene 40 times. Changes no gradient, figure or other "
             "output and is not stored in the checkpoint, so a resume may switch "
-            "it freely. Needs a held-out set (--val_scenes_file, "
-            "--eval_benchmark_dataset or --eval_benchmark_clips) and a nonzero "
+            "it freely. Needs a held-out set (--val_scenes_file or "
+            "--eval_benchmark_clips) and a nonzero "
             "--eval_every"
         ),
     )
@@ -3604,39 +3544,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "bundle and their readouts recorded per scene, while the pooled "
             "readouts stay on the training anchors. Changes no gradient and is "
             "not stored in the checkpoint, so a resume may switch it freely. "
-            "Needs a held-out set (--val_scenes_file, --eval_benchmark_dataset "
-            "or --eval_benchmark_clips); a slot must fit the held-out window and "
+            "Needs a held-out set (--val_scenes_file or --eval_benchmark_clips); "
+            "a slot must fit the held-out window and "
             "must not repeat a seated one"
-        ),
-    )
-    evaluation.add_argument(
-        "--eval_benchmark_dataset",
-        default=None,
-        metavar="NAME",
-        help=(
-            "Eval-only: score an MVTracker benchmark's test scenes as the "
-            "held-out set, in place of --val_scenes_file's -- every scene in the "
-            "dataset's own order, with its own cameras (which must be "
-            "--val_cameras) and the held-out window, loaded by the benchmark's "
-            "own protocol (its from_name; Kubric's at subset 'test') with label "
-            "depth capped at --kubric_max_depth. Every query of the benchmark is "
-            "written to the bundle in dataset order; one no anchor supervises is "
-            "written as its query point held still at confidence 0. Two "
-            "families: kubric-multiview-v3 names ending in -cached, and exactly "
-            "dex-ycb-multiview-views<digits>-cached (sensor depth, every track, "
-            "the shipped track cache; its scenes run 24 or 25 frames and each "
-            "must hold --val_seq_len). Not stored in the checkpoint. "
-            "Needs --eval_benchmark_root and a nonzero --eval_every"
-        ),
-    )
-    evaluation.add_argument(
-        "--eval_benchmark_root",
-        default=None,
-        metavar="DIR",
-        help=(
-            "The dataset root holding kubric-multiview/test or dex-ycb-multiview "
-            "for --eval_benchmark_dataset: the dataset_root MVTracker's from_name "
-            "takes. The two flags require each other"
         ),
     )
     evaluation.add_argument(
@@ -3658,8 +3568,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "supervises is written as its query point held still at confidence "
             "0. DIR/benchmark.json, the rule that wrote the set, is recorded "
             "with every eval. Not stored in the checkpoint. Needs a nonzero "
-            "--eval_every; cannot be combined with --eval_benchmark_dataset or "
-            "--eval_benchmark_root"
+            "--eval_every"
         ),
     )
     return parser
@@ -4018,81 +3927,33 @@ def _validate_args(args: argparse.Namespace) -> None:
             "whose rows name the training directory"
         )
     # The benchmark is the other held-out source, so it is checked before
-    # anything asks whether a held-out set exists. What its name alone decides
-    # is refused here; what needs the dataset opened -- its cameras, clip
-    # length and track cache -- is refused where main() builds it, still
-    # before the model load.
+    # anything asks whether a held-out set exists. What its flags alone decide
+    # is refused here; what needs the clip set opened -- the directory, each
+    # clip's format, view count and length, and benchmark.json -- is refused
+    # where main() opens it, still before the model load.
     #
-    # A clip set is checked first, so naming it beside a loader flag gets its
-    # own refusal rather than the pair rule's. Its value is compared to None,
-    # not tested for truth: an empty DIR from an unset submit variable is then
-    # refused where main() opens it instead of silently meaning no held-out
-    # set. Its clips are checked there too.
+    # Its value is compared to None, not tested for truth: an empty DIR from an
+    # unset submit variable is then refused where main() opens it instead of
+    # silently meaning no held-out set.
     if args.eval_benchmark_clips is not None:
-        if args.eval_benchmark_dataset or args.eval_benchmark_root:
-            raise ValueError(
-                "--eval_benchmark_clips cannot be combined with "
-                "--eval_benchmark_dataset or --eval_benchmark_root: each names "
-                "the held-out benchmark, and one eval scores one"
-            )
         if not args.eval_every:
             raise ValueError(
                 "--eval_benchmark_clips needs a nonzero --eval_every: "
                 "--eval_every 0 switches the held-out eval off, so the clips "
                 "would be checked and never scored"
             )
-    if args.eval_benchmark_dataset and not args.eval_benchmark_root:
-        raise ValueError(
-            "--eval_benchmark_dataset needs --eval_benchmark_root: the name says "
-            "which benchmark, the root where its directory sits "
-            "(kubric-multiview/test, dex-ycb-multiview)"
-        )
-    if args.eval_benchmark_root and not args.eval_benchmark_dataset:
-        raise ValueError(
-            "--eval_benchmark_root needs --eval_benchmark_dataset: a root alone "
-            "names no benchmark, so it would change nothing"
-        )
-    if args.eval_benchmark_dataset:
-        refusal = benchmark_name_refusal(args.eval_benchmark_dataset)
-        if refusal is not None:
-            raise ValueError(refusal)
-        if not args.eval_every:
-            raise ValueError(
-                "--eval_benchmark_dataset needs a nonzero --eval_every: "
-                "--eval_every 0 switches the held-out eval off, so the benchmark "
-                "would load and never be scored"
-            )
-    # Same parse-time refusal, same reason, for the eval's anchor flags. The
-    # readings can train now, through --query_anchor_source, but these flags
-    # touch only the held-out eval, so without a held-out set each is silently
+    # Same parse-time refusal, same reason, for the eval's anchor flag. The
+    # readings can train now, through --query_anchor_source, but this flag
+    # touches only the held-out eval, so without a held-out set it is silently
     # inert -- while run_summary.json would still file the run as scored on
     # that reading when nothing was measured.
     if args.eval_query_anchor_source is not None and not _has_held_out(args):
         raise ValueError(
-            "--eval_query_anchor_source needs a held-out set (--val_scenes_file, "
-            "--eval_benchmark_dataset or --eval_benchmark_clips): the flag only "
+            "--eval_query_anchor_source needs a held-out set (--val_scenes_file "
+            "or --eval_benchmark_clips): the flag only "
             "ever reaches the held-out eval, so without one it changes nothing "
             "and would label a run it never measured"
         )
-    if args.oracle_query_anchor and not _has_held_out(args):
-        raise ValueError(
-            "--oracle_query_anchor needs a held-out set (--val_scenes_file, "
-            "--eval_benchmark_dataset or --eval_benchmark_clips): the flag only "
-            "ever reaches the held-out eval, so without one it changes nothing "
-            "and would label a run it never measured"
-        )
-    if args.ground_truth_query_anchor and not _has_held_out(args):
-        raise ValueError(
-            "--ground_truth_query_anchor needs a held-out set (--val_scenes_file, "
-            "--eval_benchmark_dataset or --eval_benchmark_clips): the flag only "
-            "ever reaches the held-out eval, so without one it changes nothing "
-            "and would label a run it never measured"
-        )
-    # One eval writes one curve, so two spellings naming different readings
-    # are refused -- by the resolver itself, which keeps the precedence and the
-    # conflict rule in one place. Called here for its refusals, at parse time;
-    # the value is derived again where it is used.
-    _eval_query_anchor_source(args)
     # The visual dump rides the held-out eval, so a flag that can never reach
     # one is refused here rather than silently writing nothing. Scene names
     # are checked against the held-out set itself in run_training's preflight,
@@ -4100,8 +3961,8 @@ def _validate_args(args: argparse.Namespace) -> None:
     if args.eval_visual_scenes:
         if not _has_held_out(args):
             raise ValueError(
-                "--eval_visual_scenes needs a held-out set (--val_scenes_file, "
-                "--eval_benchmark_dataset or --eval_benchmark_clips): the dump is "
+                "--eval_visual_scenes needs a held-out set (--val_scenes_file "
+                "or --eval_benchmark_clips): the dump is "
                 "written by the held-out eval, so without one nothing would ever "
                 "be written"
             )
@@ -4201,8 +4062,8 @@ def _validate_args(args: argparse.Namespace) -> None:
     if args.eval_query_anchors is not None:
         if not _has_held_out(args):
             raise ValueError(
-                "--eval_query_anchors needs a held-out set (--val_scenes_file, "
-                "--eval_benchmark_dataset or --eval_benchmark_clips): the anchors "
+                "--eval_query_anchors needs a held-out set (--val_scenes_file "
+                "or --eval_benchmark_clips): the anchors "
                 "only ever reach the held-out eval, so without one they change "
                 "nothing"
             )
@@ -4305,10 +4166,10 @@ def _plan_summary(tally, args) -> dict:
         ),
         "time_bound": dict(bounds),
         "stride": dict(strides),
-        # The RECORDED draw's size, not what a step supervises: with
-        # --honour_recorded_tracks off (the default) every step supervises the
-        # scene's whole eligible pool, measured at 5486-5789 entries against a
-        # recorded ~2048. Named accordingly so the two are not confused.
+        # The RECORDED draw's size, not what a step supervises: every step
+        # supervises the scene's whole eligible pool, measured at 5486-5789
+        # entries against a recorded ~2048. Named accordingly so the two are
+        # not confused.
         "recorded_tracks_per_step": (
             None
             if not tracks
@@ -4318,9 +4179,8 @@ def _plan_summary(tally, args) -> dict:
                 "mean": sum(tracks) / len(tracks),
             }
         ),
-        # Non-zero is normal: the loader draws from overlapping pools. Reported so
-        # a positional selection and a set-based one differ by a number here
-        # rather than by supervision quietly going missing.
+        # Non-zero is normal: the loader draws from overlapping pools. A fact
+        # about the manifest's recorded draw, which no step reads.
         "duplicate_track_ids": (
             None
             if not duplicates
@@ -4385,16 +4245,8 @@ def _plan_summary(tally, args) -> dict:
             # trained against its own, so it is recorded here beside the
             # checkpoint's refused copy, for an archived summary to say which.
             "query_anchor_source": args.query_anchor_source,
-            # Whether the held-out tracks were scored on the query point's true
-            # position, or on ground-truth depth at the anchor pixel: derived
-            # from eval_query_anchor_source below and kept for the readers that
-            # predate it, False both without a held-out set. On a head trained
-            # against its own anchor, either reading measures how much the head
-            # depends on that anchor, not what correct geometry buys.
-            "oracle_query_anchor": eval_source == "query_position",
-            "ground_truth_query_anchor": eval_source == "gt_depth",
             # The reading the held-out eval scores on, by name: the training
-            # source unless an eval flag overrides it.
+            # source unless --eval_query_anchor_source overrides it.
             "eval_query_anchor_source": eval_source,
             "confidence_alpha": args.confidence_alpha,
             # What alpha the run actually trained under, as opposed to what was
@@ -4488,7 +4340,8 @@ def open_step_history(output_dir, *, start_step: int) -> Path:
     the last checkpoint, so a resume truncates at its own start step rather than
     appending a second, contradictory record for the same step. It reads only
     ``step`` and rewrites survivors verbatim, so nothing here migrates an earlier
-    segment's rows -- hence the add-only column set in `append_step_history`.
+    segment's rows: a run resumed on a commit that writes other columns keeps
+    both shapes, split at the resume step.
     """
 
     path = Path(output_dir) / "history.jsonl"
@@ -4515,14 +4368,6 @@ def append_step_history(path: Path, outcome: StepOutcome, *, pool: str | None = 
     the loop would not. One open per step is nothing against a step measured in
     seconds of GPU work.
 
-    `anchor_count` and `active_anchor_count` are derived here, not fields: they
-    were superseded by `anchor_sample_counts`, but a resume appends without
-    rewriting earlier rows, so dropping them mid-run splits one file into two
-    shapes. Delete them and their assertion in
-    `test_every_step_is_flushed_to_the_history_file` once no unfinished run has
-    rows from before this landed -- "will append again", not "running now": a
-    run stopped on SIGUSR1 still has thousands of steps to write.
-
     `pool` is the step's pool label in a run with an extra pool, written as a
     `pool` key; without one no key is written, so a single-source run's rows
     keep their shape.  A run cannot switch between the two -- the sampler
@@ -4530,11 +4375,6 @@ def append_step_history(path: Path, outcome: StepOutcome, *, pool: str | None = 
     """
 
     record = asdict(outcome)
-    counts = outcome.anchor_sample_counts
-    record["anchor_count"] = None if counts is None else len(counts)
-    record["active_anchor_count"] = (
-        None if counts is None else sum(1 for count in counts if count > 0)
-    )
     if pool is not None:
         record["pool"] = pool
     with path.open("a", encoding="utf-8") as handle:
@@ -4605,11 +4445,9 @@ class HeldOut:
 
     ``scene_provider`` serves ``plans`` -- the training provider for
     --val_scenes_file's scenes, which the replay protocol loads like any step,
-    a :class:`arc.training.scene_provider.BenchmarkSceneProvider`, which
-    loads a benchmark by its own, or a
-    :class:`arc.training.scene_provider.BenchmarkClipSceneProvider`, which
-    reads a benchmark's clip set. ``benchmark`` is what the eval records about
-    a benchmark (see :func:`_benchmark_record`), None for a scene list.
+    or a :class:`arc.training.scene_provider.BenchmarkClipSceneProvider`,
+    which reads a benchmark's clip set. ``benchmark`` is what the eval records
+    about a benchmark (see :func:`_benchmark_record`), None for a scene list.
     """
 
     plans: list
@@ -5938,7 +5776,7 @@ def seed_time_index_embedding(model, args) -> bool:
 
     if args.time_embedding_init == "zeros" or args.resume:
         return False
-    if TIME_EMBEDDING_KEY not in model.consumed_legacy_missing_keys:
+    if Arc.TIME_EMBEDDING_KEY not in model.consumed_legacy_missing_keys:
         raise RuntimeError(
             "Refusing to reinitialize a time-index embedding that was loaded "
             "from the checkpoint rather than zero-filled; pass "
@@ -6271,10 +6109,9 @@ def main() -> None:
     if not args.checkpoint_dir or not args.output_dir:
         parser.error("--checkpoint_dir and --output_dir are required to train")
 
-    # A benchmark is opened before the seeding and the model load: a wrong
-    # root, camera set, clip length or track cache -- or a clip set's
-    # malformed or misshapen clip -- is refused at no model load's cost, and
-    # opening it draws no randomness either way.
+    # A benchmark is opened before the seeding and the model load: a clip
+    # set's missing directory or malformed or misshapen clip is refused at
+    # no model load's cost, and opening it draws no randomness.
     try:
         benchmark_provider = _open_benchmark(args)
     except ValueError as exc:
@@ -6294,17 +6131,11 @@ def main() -> None:
 
     install_signal_handlers()
 
-    late_global_blocks = (
-        args.late_global_blocks
-        if args.freeze_mode == "temporal_tracking_late_global"
-        else None
-    )
     model = Arc.from_pretrained(
         args.checkpoint_dir, max_time_indices=args.max_time_indices
     ).to("cuda")
     model.set_freeze(
         args.freeze_mode,
-        late_global_blocks=late_global_blocks,
         depth_input=args.depth_input,
         camera_input=args.camera_input,
         # The refiner trains only when a second pass exists to read it; at
@@ -6316,7 +6147,6 @@ def main() -> None:
         model,
         freeze_mode=args.freeze_mode,
         max_time_indices=args.max_time_indices,
-        late_global_blocks=late_global_blocks,
         depth_input=args.depth_input,
         camera_input=args.camera_input,
         refine=args.refine_iters > 1,
@@ -6355,7 +6185,6 @@ def main() -> None:
         dataset_name=args.dataset_name,
         size=args.size,
         min_shared_queries=args.min_shared_queries,
-        honour_recorded_tracks=args.honour_recorded_tracks,
         max_depth=args.kubric_max_depth,
         query_anchor_slots=parse_query_anchor_slots(
             args.query_anchors, flag="--query_anchors"
@@ -6368,8 +6197,8 @@ def main() -> None:
     # are built with the Kubric provider's settings, flag for flag -- the
     # working size, the track-pool guard, the depth cap (Kubric's applied by its
     # loader, the clips' by the provider), the anchor spec and the geometry
-    # inputs. The held-out set, the benchmark and the track-id summary below
-    # keep the Kubric provider.
+    # inputs. The held-out set and the benchmark below keep the Kubric
+    # provider.
     training_provider = provider
     if args.extra_pool is not None:
         from arc.training.scene_provider import (
@@ -6475,14 +6304,6 @@ def main() -> None:
         "trainable_tensor_count": report["tensor_count"],
         "trainable_parameter_count": report["parameter_count"],
         "learning_rates": learning_rates,
-        # Zero unless --honour_recorded_tracks: nothing is requested otherwise.
-        # Reported rather than raised on, because a recorded draw is not
-        # reproducible (V6(c)) and a raise would fire on nearly every record.
-        # Rank 0's provider's counts: above one rank the run is a sampled pool,
-        # whose records carry no track ids, so every rank's stay at zero.
-        "honour_recorded_tracks": bool(args.honour_recorded_tracks),
-        "requested_track_ids": provider.requested_track_ids,
-        "missing_track_ids": provider.missing_track_ids,
         # In the run's own artifacts because it mirrors a value from another
         # repo's config: when the two curves are compared, the depth clip each
         # was trained under should be readable from the run rather than inferred
@@ -6638,16 +6459,12 @@ def _has_held_out(args) -> bool:
 
     Every eval-only flag and the held-out window's seating check gate on this
     rather than on --val_scenes_file, so a benchmark-only run is checked
-    exactly like one with a scene list. A benchmark is a loader's
-    (--eval_benchmark_dataset) or a clip set (--eval_benchmark_clips); the clip
-    flag counts whenever it is given, even empty (see _validate_args).
+    exactly like one with a scene list. A benchmark is a clip set
+    (--eval_benchmark_clips), which counts whenever it is given, even empty
+    (see _validate_args).
     """
 
-    return bool(
-        args.val_scenes_file
-        or args.eval_benchmark_dataset
-        or args.eval_benchmark_clips is not None
-    )
+    return bool(args.val_scenes_file or args.eval_benchmark_clips is not None)
 
 
 def _eval_anchor_slots(args) -> tuple[tuple[int, int], ...]:
@@ -6661,9 +6478,8 @@ def _eval_anchor_slots(args) -> tuple[tuple[int, int], ...]:
     cannot seat, and one the spec already seats, which would anchor one
     observation twice.
 
-    Pure, like :func:`_eval_query_anchor_source`: _validate_args calls it for
-    its refusals and run_training, through :func:`_eval_anchor_spec`, for the
-    value.
+    Pure: _validate_args calls it for its refusals and run_training, through
+    :func:`_eval_anchor_spec`, for the value.
     """
 
     values = args.eval_query_anchors
@@ -6721,64 +6537,28 @@ def _eval_anchor_spec(args) -> list[str] | None:
     ]
 
 
-# The two pre-existing eval flags, each the spelling of one
-# --eval_query_anchor_source reading. Kept so every recorded command still
-# runs; nothing past the resolver below reads them.
-_EVAL_QUERY_ANCHOR_ALIASES = (
-    ("oracle_query_anchor", "query_position"),
-    ("ground_truth_query_anchor", "gt_depth"),
-)
-
-
 def _eval_query_anchor_source(args) -> str:
     """The query anchor the held-out eval composes the tracks on, from flags.
 
-    ``--eval_query_anchor_source`` when given, else the alias that is set,
-    else the training source, ``--query_anchor_source``: a model is scored on
-    the anchor it trained against unless the flags say otherwise, which is
-    what lets one switch score a ground-truth-trained run on its own predicted
-    anchor.  Two spellings that name different readings raise, since one eval
-    writes one curve -- the two aliases together, or an alias against a
-    canonical flag naming another source; two that agree are one request said
-    twice, and pass.
+    ``--eval_query_anchor_source`` when given, else the training source,
+    ``--query_anchor_source``: a model is scored on the anchor it trained
+    against unless the flag says otherwise, which is what lets one switch
+    score a ground-truth-trained run on its own predicted anchor.
 
-    Pure, so ``_validate_args``, which calls this for its refusals, stays
-    idempotent over one namespace; run_training and ``_plan_summary`` call it
-    for the value, so the precedence is stated here and nowhere else.
+    Pure; run_training and ``_plan_summary`` call it for the value, so the
+    precedence is stated here and nowhere else.
     """
 
-    named = [
-        (flag, source)
-        for flag, source in _EVAL_QUERY_ANCHOR_ALIASES
-        if getattr(args, flag)
-    ]
-    if len(named) > 1:
-        raise ValueError(
-            f"--{named[0][0]} cannot be combined with --{named[1][0]}: each "
-            "replaces the query anchor with a different ground-truth reading "
-            "and the eval writes one curve; drop one of the two flags"
-        )
-    explicit = args.eval_query_anchor_source
-    if named and explicit is not None and explicit != named[0][1]:
-        flag, source = named[0]
-        raise ValueError(
-            f"--{flag} (--eval_query_anchor_source {source}) cannot be combined "
-            f"with --eval_query_anchor_source {explicit}: each names a different "
-            "query anchor and the eval writes one curve; drop one of the two "
-            "flags"
-        )
-    if explicit is not None:
-        return explicit
-    if named:
-        return named[0][1]
+    if args.eval_query_anchor_source is not None:
+        return args.eval_query_anchor_source
     return args.query_anchor_source
 
 
 def _val_plans(args) -> list[StepPlan]:
     """Held-out scenes as plans, so eval and training share one scene path.
 
-    These carry no ``track_indices``: there is no recorded draw to replay on the
-    held-out side, so every eligible track is supervised. The window is
+    These carry no ``track_indices``: there is no recorded draw on the held-out
+    side, and every step supervises every eligible track anyway. The window is
     :func:`_val_window`'s -- training's own ``select_times`` over the held-out
     clip -- which is what makes the two curves the same measurement.
     """
@@ -6807,10 +6587,7 @@ def _open_benchmark(args):
     training spec's seated held-out slots, exactly as --val_scenes_file's are.
     A clip set (--eval_benchmark_clips) takes each clip's views by position, so
     every clip must hold len(--val_cameras) views and --val_seq_len frames
-    (:class:`arc.training.scene_provider.BenchmarkClipSceneProvider`). A
-    loader's set (--eval_benchmark_dataset) must return --val_cameras
-    themselves and fit --val_seq_len by its loader's clip rule
-    (:class:`arc.training.scene_provider.BenchmarkSceneProvider`). Raises
+    (:class:`arc.training.scene_provider.BenchmarkClipSceneProvider`). Raises
     ``ValueError`` for what opening the set reveals.
     """
 
@@ -6827,21 +6604,7 @@ def _open_benchmark(args):
             input_depth=args.depth_input,
             input_camera_vectors=args.camera_input,
         )
-    if not args.eval_benchmark_dataset:
-        return None
-    from arc.training.scene_provider import BenchmarkSceneProvider
-
-    return BenchmarkSceneProvider(
-        dataset_name=args.eval_benchmark_dataset,
-        dataset_root=args.eval_benchmark_root,
-        cameras=args.val_cameras,
-        seq_len=args.val_seq_len,
-        max_depth=args.kubric_max_depth,
-        query_anchor_slots=_val_anchor_slots(args),
-        size=args.size,
-        input_depth=args.depth_input,
-        input_camera_vectors=args.camera_input,
-    )
+    return None
 
 
 def _held_out_set(args, provider, benchmark_provider) -> HeldOut | None:
@@ -6866,8 +6629,7 @@ def _held_out_set(args, provider, benchmark_provider) -> HeldOut | None:
 def _benchmark_plans(args, provider) -> list[StepPlan]:
     """A benchmark's test scenes as held-out plans, every one, in its own order.
 
-    On the provider's cameras -- a loader's own, equal to --val_cameras, which
-    the provider checked, or a clip set's view positions 0..V-1, which its
+    On the provider's cameras -- a clip set's view positions 0..V-1, which its
     provider maps through each clip's view_ids -- and on the same
     :func:`_val_window` the scene-list plans get, so every held-out source is
     scored on one window.

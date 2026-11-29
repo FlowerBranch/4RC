@@ -34,12 +34,10 @@ from .trainer_state import (
     save_atomically,
 )
 from .predictions import (
-    LEGACY_PREDICTION_KEYS,
     OCCLUSION_DISTANCE_M,
     PREDICTION_KEYS,
     UNTHRESHOLDED_PREDICTION_KEYS,
     build_prediction_arrays,
-    read_scene_predictions,
     reference_tau,
     write_scene_predictions,
 )
@@ -141,12 +139,10 @@ __all__ = [
     "load_temporal_patch_model",
     "load_temporal_tracking_checkpoint",
     "ManifestPlanError",
-    "LEGACY_PREDICTION_KEYS",
     "OCCLUSION_DISTANCE_M",
     "PREDICTION_KEYS",
     "UNTHRESHOLDED_PREDICTION_KEYS",
     "build_prediction_arrays",
-    "read_scene_predictions",
     "reference_tau",
     "write_scene_predictions",
     "PlanTally",

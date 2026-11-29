@@ -1,19 +1,18 @@
 """Pins for the replay's last mile: the provider and the prediction schema.
 
-Three hazards live here, and none of them raises on its own.
+Two hazards live here, and neither raises on its own.
 
-A **set-based** track selection silently drops query points, because a record's
-``track_indices`` repeat by design. The **covered-timestep** convention in
-``query_points[:, 0]`` is a plain integer either way, so writing original frame
-numbers produces a well-formed file that scores every query against the wrong row.
-And the **axis change** from this repo's camera-major observations to the
-scorers' fused timesteps is the kind of transpose that yields plausible numbers
-when wrong.
+The **covered-timestep** convention in ``query_points[:, 0]`` is a plain
+integer either way, so writing original frame numbers produces a well-formed
+file that scores every query against the wrong row. And the **axis change**
+from this repo's camera-major observations to the scorers' fused timesteps is
+the kind of transpose that yields plausible numbers when wrong.
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import re
 from pathlib import Path
@@ -25,19 +24,15 @@ import torch
 
 import train_temporal_tracking as train_cli
 from arc.training.predictions import (
-    LEGACY_PREDICTION_KEYS,
     OCCLUSION_DISTANCE_M,
     PREDICTION_KEYS,
     UNTHRESHOLDED_PREDICTION_KEYS,
     build_prediction_arrays,
-    read_scene_predictions,
-    reference_tau,
     write_scene_predictions,
 )
 from arc.training.scene_provider import (
     SceneProviderError,
     rotation_from_degrees,
-    select_tracks_positionally,
 )
 from scene_fixtures import fixture_datapoint, fixture_scene
 
@@ -73,43 +68,6 @@ def test_the_vendored_scene_archive_is_byte_identical_to_its_recorded_hash():
     assert hashlib.sha256(body.encode()).hexdigest() == recorded[0]
 
 
-# ------------------------------------------------------------ track selection ---
-
-
-def test_repeated_track_ids_yield_repeated_positions():
-    """The hazard the manifest schema names, one layer below the planner.
-
-    A repeat is a second, independent column with its own query timestep. The
-    planner already keeps duplicates in the record; this is the point where a
-    ``set`` would finally drop them -- and the loss would simply supervise fewer
-    points than the manifest says, with every count still looking plausible.
-    """
-
-    selection = select_tracks_positionally([7, 3, 9, 1], [3, 7, 3, 1, 3])
-
-    assert selection.positions == (1, 0, 1, 3, 1)
-    assert selection.found == 5
-    assert selection.requested == 5
-    assert selection.missing == ()
-
-
-def test_ids_the_pool_does_not_carry_are_reported_not_skipped():
-    """Whether a gap is tolerable is policy; hiding it is never policy."""
-
-    selection = select_tracks_positionally([7, 3], [3, 42, 7, 99])
-
-    assert selection.positions == (1, 0)
-    assert selection.missing == (42, 99)
-    assert selection.found == 2
-    assert selection.requested == 4
-
-
-def test_a_repeated_id_in_the_pool_itself_maps_deterministically():
-    """First occurrence wins, so two runs agree on which column an id means."""
-
-    assert select_tracks_positionally([5, 5, 5], [5]).positions == (0,)
-
-
 # --------------------------------------------------------------- track route ---
 
 
@@ -121,86 +79,25 @@ def _provider(**kwargs):
 
 
 class _Plan:
-    """Just the two fields the route reads."""
+    """A plan's ``seq_name``, and ``track_indices`` to show it is never read."""
 
     def __init__(self, track_indices=()):
         self.seq_name = "0000"
         self.track_indices = tuple(track_indices)
 
 
-def test_the_default_route_supervises_the_pool_and_ignores_the_recorded_draw():
-    """V6(c): a recorded draw is not reproducible, so it is not the default.
+def test_the_pool_guard_measures_the_pool_not_the_recorded_draw():
+    """V6(c): a recorded draw is not reproducible, so it is never read.
 
-    The record here names ids the pool does not carry *and* omits ids it does.
-    The default route must not consult it at all -- not intersect with it, not
-    prefer it, not order by it. Every eligible column is supervised, in pool
-    order, and nothing is counted as missing because nothing was requested.
+    The record here names ids the pool does not carry *and* omits ids it does,
+    sharing one id with a four-entry pool: a guard on the intersection would
+    refuse it at ``min_shared_queries=2``, and the guard measures the pool
+    alone. That a step then supervises every eligible column, in pool order,
+    is pinned through ``__call__`` by test_extra_pool.py's
+    ``test_a_kubric_world_written_as_a_clip_is_the_scene_mvtracker_provider_builds``.
     """
 
-    provider = _provider()
-
-    selection = provider.select_columns(_Plan([42, 99, 7]), [7, 3, 9, 1])
-
-    assert selection.positions == (0, 1, 2, 3)
-    assert selection.requested == 4
-    assert selection.missing == ()
-    assert (provider.requested_track_ids, provider.missing_track_ids) == (0, 0)
-
-
-def test_the_opt_in_route_counts_missing_ids_and_does_not_raise():
-    """A raise here would fire on essentially every real record.
-
-    Two draws of one scene share 739 then 665 of their ~1800-1850 unique ids, so
-    "all requested ids present" is not a condition any manifest row satisfies.
-    The gap is reported instead -- and it accumulates across steps, because one
-    record's shortfall says nothing while a run's total says how far the replay
-    drifted.
-    """
-
-    provider = _provider(honour_recorded_tracks=True)
-
-    first = provider.select_columns(_Plan([3, 42, 7, 99]), [7, 3])
-    provider.select_columns(_Plan([7, 5, 3]), [7, 3])
-
-    assert first.positions == (1, 0)
-    assert first.missing == (42, 99)
-    assert (provider.requested_track_ids, provider.missing_track_ids) == (7, 3)
-
-
-def test_the_pool_guard_measures_the_pool_even_when_the_draw_is_honoured():
-    """The threshold must never see the intersection, on either route.
-
-    A small intersection is the *expected* case -- jaccard 0.256 and 0.219 over
-    two measurements -- so a threshold on matched ids would re-impose exactly
-    what dropping the raise removed. Here a healthy pool with an almost-disjoint
-    record passes.
-    """
-
-    provider = _provider(min_shared_queries=4, honour_recorded_tracks=True)
-
-    selection = provider.select_columns(_Plan([9, 42, 99]), [7, 3, 9, 1])
-
-    assert selection.positions == (2,)
-    assert provider.missing_track_ids == 2
-
-
-def test_a_record_sharing_nothing_with_a_healthy_pool_is_refused_separately():
-    """Zero columns is not a small selection; it is an empty gather.
-
-    Kept apart from the pool guard so the message names the real cause: the
-    scene is fine, the record simply does not intersect it.
-    """
-
-    with pytest.raises(SceneProviderError, match="nothing to supervise"):
-        _provider(honour_recorded_tracks=True).select_columns(_Plan([42, 99]), [7, 3])
-
-
-def test_the_opt_in_route_falls_back_when_a_record_carries_no_draw():
-    """An eval plan has no ``track_indices``; the flag must not empty the step."""
-
-    provider = _provider(honour_recorded_tracks=True)
-
-    assert provider.select_columns(_Plan([]), [7, 3, 9]).positions == (0, 1, 2)
+    _provider(min_shared_queries=2).check_track_pool(_Plan([42, 99, 7]), [7, 3, 9, 1])
 
 
 def test_the_pool_guard_reports_the_pool_size_not_a_missing_intersection():
@@ -212,11 +109,33 @@ def test_the_pool_guard_reports_the_pool_size_not_a_missing_intersection():
     """
 
     with pytest.raises(SceneProviderError) as error:
-        _provider(min_shared_queries=64).select_columns(_Plan(), [7, 3])
+        _provider(min_shared_queries=64).check_track_pool(_Plan(), [7, 3])
 
     message = str(error.value)
     assert "only 2 eligible tracks" in message
     assert "not a" in message and "recorded draw" in message
+
+
+def test_every_load_applies_the_pool_guard():
+    """``__call__`` refuses a loaded pool below ``--min_shared_queries`` before
+    it builds a scene: the guard runs on every load, not only when called
+    directly."""
+
+    from test_extra_pool import _plan
+
+    class _Pool:
+        seq_names = ["0000"]
+
+        def __getitem__(self, index):
+            sample = fixture_datapoint(time_count=6, view_count=3)
+            sample.sample_track_indices = [0, 1, 2]
+            return sample, True
+
+    provider = _provider(min_shared_queries=4)
+    provider._datasets["/kubric"] = _Pool()
+
+    with pytest.raises(SceneProviderError, match="only 3 eligible tracks"):
+        provider(_plan("/kubric"))
 
 
 # ------------------------------------------------------------ scene transform ---
@@ -711,7 +630,7 @@ def test_an_unthresholded_bundle_trips_the_cluster_scorers_own_missing_key_branc
     )
 
     z = np.load(path)
-    assert set(LEGACY_PREDICTION_KEYS) - set(z.files) == {"occ"}
+    assert {"pred", "gt", "occ", "query_points", "gt_vis_any"} - set(z.files) == {"occ"}
     with pytest.raises(KeyError):
         z["occ"]
 
@@ -730,79 +649,33 @@ def test_an_occlusion_array_beside_a_non_finite_threshold_never_reaches_disk(tmp
         write_scene_predictions(tmp_path / "0001.npz", arrays)
 
 
-def test_a_legacy_bundle_is_refused_until_the_caller_asks_for_oracle_visibility(tmp_path):
-    """An old bundle's `occ` IS `~gt_vis_any`, and no post-hoc fix recovers a
-    prediction that was never made.
-
-    Scored by default it would put an oracle-occlusion AJ in the same table as a
-    real one, which is the failure this change exists to end -- so the reader
-    refuses rather than returning a flag a caller can forget to check.
+def test_the_cluster_validator_takes_occ_as_its_bundle_writer_passes_it():
+    """The cluster repo's ``triton/arrow/bundle.py`` loads predictions.py by
+    path and checks every bundle it writes with ``occ=``, a keyword no in-repo
+    caller passes: a ``(T,N)`` occlusion array passes, a transposed one is
+    refused.
     """
 
-    arrays = build_prediction_arrays(**_bundle())
-    legacy = {key: arrays[key] for key in LEGACY_PREDICTION_KEYS}
-    legacy["occ"] = ~arrays["gt_vis_any"]
-    path = tmp_path / "legacy.npz"
-    np.savez_compressed(path, **legacy)
-
-    with pytest.raises(ValueError, match="predates the confidence contract"):
-        read_scene_predictions(path)
-
-    loaded = read_scene_predictions(path, allow_unscorable=True)
-    assert set(loaded) == set(LEGACY_PREDICTION_KEYS)
-
-
-def test_a_bundle_with_no_operating_point_is_refused_until_the_caller_opts_in(tmp_path):
-    """The second half of the same gate, with its own message.
-
-    A tau-sweeping consumer opts in because it reads `conf` and never `occ`; one
-    that meant to read `occ` gets told there is no threshold behind it.
-    """
-
-    path = write_scene_predictions(
-        tmp_path / "0001.npz",
-        build_prediction_arrays(**_bundle(confidence_alpha=None)),
+    spec = importlib.util.spec_from_file_location(
+        "arc_training_predictions",
+        Path(__file__).resolve().parents[1] / "arc" / "training" / "predictions.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    time_count, track_count = 4, 3
+    conf = np.linspace(0.0, 1.0, time_count * track_count, dtype=np.float32)
+    conf = conf.reshape(time_count, track_count)
+    arrays = dict(
+        pred=np.zeros((time_count, track_count, 3), np.float32),
+        gt=np.zeros((time_count, track_count, 3), np.float32),
+        conf=conf,
+        queries=np.zeros((track_count, 4), np.float32),
+        visible=np.ones((time_count, track_count), bool),
     )
 
-    with pytest.raises(ValueError, match="no reference operating point"):
-        read_scene_predictions(path)
-
-    loaded = read_scene_predictions(path, allow_unscorable=True)
-    assert "occ" not in loaded and np.isfinite(loaded["conf"]).all()
-
-
-def test_an_unthresholded_bundle_is_shape_checked_too(tmp_path):
-    """The opt-in caller is the one that needs the shape contract MOST.
-
-    A tau-sweeping consumer passes allow_unscorable=True and then indexes `conf`
-    against `pred`, `gt` and `gt_vis_any` itself -- so enforcing the contract only
-    on the thresholded path, which that consumer never takes, would be backwards.
-    The writer checks keys and not shapes, so nothing else stands between a
-    malformed file and the sweep.
-    """
-
-    arrays = build_prediction_arrays(**_bundle(confidence_alpha=None))
-    arrays["conf"] = np.zeros((7, 7), dtype=np.float32)
-    path = write_scene_predictions(tmp_path / "0001.npz", arrays)
-
-    with pytest.raises(ValueError, match="conf must have shape"):
-        read_scene_predictions(path, allow_unscorable=True)
-
-
-def test_a_bundle_whose_occlusion_disagrees_with_its_own_threshold_is_refused(tmp_path):
-    """The point of recording tau is that a figure cannot be separated from it.
-
-    The writer makes them agree by construction, so this catches the case the
-    construction cannot: a file edited, half-migrated or assembled elsewhere.
-    """
-
-    arrays = build_prediction_arrays(**_bundle())
-    arrays["occ"] = arrays["occ"].copy()
-    arrays["occ"][0, 0] = not arrays["occ"][0, 0]
-    path = write_scene_predictions(tmp_path / "0001.npz", arrays)
-
-    with pytest.raises(ValueError, match="not `~\\(conf >= tau\\)`"):
-        read_scene_predictions(path)
+    module._validate_shapes(**arrays, occ=~(conf >= 0.5))
+    with pytest.raises(ValueError, match=r"occ must have shape \(4, 3\), got \(3, 4\)"):
+        module._validate_shapes(**arrays, occ=np.zeros((track_count, time_count), bool))
 
 
 # ------------------------------------------------------------- axis fusion ---
@@ -817,7 +690,7 @@ def test_cameras_are_fused_per_timestep_by_confidence(dumped_scene):
     `score_joint.py`'s rule rather than by inspection.
     """
 
-    from arc.training import build_anchor_correspondences, fit_scene_sim3
+    from arc.training import build_anchor_correspondences
 
     scene = dumped_scene
     correspondences, _ = build_anchor_correspondences(scene)
@@ -839,7 +712,7 @@ def test_cameras_are_fused_per_timestep_by_confidence(dumped_scene):
         "pose_enc": torch.zeros(1, observations, 9),
     }
 
-    from arc.training import DetachedSim3, gather_query_anchor_points
+    from arc.training import DetachedSim3
 
     alignment = DetachedSim3(torch.tensor(1.0), torch.eye(3), torch.zeros(3))
     anchors = torch.zeros(correspondences.count, 3)
