@@ -1126,10 +1126,10 @@ def train_step(
                     # bundles carry; at K=1 that is pass 0, as today.
                     stats = confidence_stats(raw)
                 result = sparse_tracking_loss(
-                    # conf_track_multi is dropped by default and the confidence term
-                    # needs it; keeping it costs device memory, so it is kept only
-                    # when something reads it. Sync needs only track_multi, which
-                    # survives either way.
+                    # The loss gets conf_track_multi only when the confidence term
+                    # reads it; `raw` still holds the tensor until this pass's
+                    # `del raw` after its backward, at any weight. Sync needs only
+                    # track_multi, which survives either way.
                     tracking_only(raw, keep_confidence=confidence_weight > 0),
                     scene,
                     per_anchor_correspondences[anchor_index],
@@ -1257,7 +1257,8 @@ def train_step(
 
     backward_through_cut(cut_pairs)
     del cut_feats, cut_pairs, feats, recon, images
-    # The ternary binds `norms` on both paths for the drivers' unbound-name gate.
+    # The ternary binds `norms` on both paths for the unbound-name gate
+    # (tests/test_static_analysis.py).
     norms = (
         finish_window(
             model=model, optimizer=optimizer, scaler=scaler, grad_clip=grad_clip
@@ -2308,8 +2309,9 @@ def _prediction_columns(
         "predicted_positions": predicted_tn,
         "ground_truth_positions": target_tn,
         # The model's own channel. `occ` is derived from it in the build, at
-        # `confidence_alpha / d` -- the scorer wants predicted visibility and
-        # inverts what is stored, so what is stored is occlusion.
+        # `confidence_alpha / d`, and stored as occlusion because the five-key
+        # schema the cluster's score.py writes stores it so; score_curve.py
+        # never reads `occ` and thresholds this channel itself.
         "confidence": confidence_tn,
         "query_points": queries,
         "visible_any_camera": visible_tn,
@@ -3017,8 +3019,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "save_every divisible by N (default: %(default)s)"
         ),
     )
-    training.add_argument("--lr", type=float, default=1e-5)
-    training.add_argument("--embedding_lr", type=float, default=None)
+    training.add_argument(
+        "--lr",
+        type=float,
+        default=1e-5,
+        help=(
+            "Peak learning rate of the decoder group: the motion decoder (with "
+            "its refiner when --refine_iters trains it), the track head and any "
+            "trained depth or camera injection. The other groups default from "
+            "it: --embedding_lr to it, --encoder_lr to 0.1 x it, --geometry_lr to "
+            "the encoder blocks' rate. AdamW without weight decay; the warmup and "
+            "cosine schedule scales every group's rate by the same factor. A "
+            "--resume keeps the checkpoint's base rates, and only warns when this "
+            "or another rate flag changed them (default: %(default)s)"
+        ),
+    )
+    training.add_argument(
+        "--embedding_lr",
+        type=float,
+        default=None,
+        help=(
+            "Rate of the time-index table's own optimizer group; must be finite "
+            "and positive. Default: --lr. A --resume keeps the checkpoint's rate, "
+            "as for --lr"
+        ),
+    )
     training.add_argument(
         "--time_embedding_init",
         choices=("zeros", "orthogonal"),
@@ -3071,8 +3096,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Cosine floor as a fraction of the base rate (default: %(default)s)",
     )
-    training.add_argument("--grad_clip", type=float, default=1.0)
-    training.add_argument("--huber_delta_m", type=float, default=0.05)
+    training.add_argument(
+        "--grad_clip",
+        type=float,
+        default=1.0,
+        help=(
+            "Largest total gradient norm, over every trainable parameter at "
+            "once, applied once per optimizer step to the gradient averaged over "
+            "the --grad_accum window (and across ranks under WORLD_SIZE > 1). "
+            "history.jsonl records the norm before clipping as "
+            "gradient_norms.clipped_total (default: %(default)s)"
+        ),
+    )
+    training.add_argument(
+        "--huber_delta_m",
+        type=float,
+        default=0.05,
+        help=(
+            "Huber knee in metres: quadratic below, linear above. The one knee of "
+            "the position term, of the sync, velocity, point and confidence "
+            "terms, and of the held-out losses. Recorded in run_summary.json but "
+            "not compared on --resume (default: %(default)s)"
+        ),
+    )
     training.add_argument(
         "--sync_weight",
         type=float,
@@ -3082,11 +3128,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "observation slots owe identical displacement fields at every pixel. "
             "0 (the default) skips the term entirely, keeping archived runs "
             "reproducible. The term builds a dense difference over every "
-            "synchronized pair per anchor, and that cost has never been measured "
-            "-- only the per-anchor cost has been -- "
-            "against the committed run's 20 GiB of headroom (peak 119.5 GiB of "
-            "139.8 on its 5-view steps). A 6-step smoke at the committed window "
-            "is what settles it."
+            "synchronized pair on each head pass (once per anchor at "
+            "--refine_iters 1, K times per anchor at K > 1); measured on 6-view "
+            "steps it peaks under 1 GiB, intermediates and backward buffers "
+            "included, all freed by that pass's own backward."
         ),
     )
     training.add_argument(
@@ -3261,9 +3306,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "alpha*log(conf) that is order hundreds when confidence is order "
             "hundreds, against a position loss of order 0.03 -- so 1.0 is not "
             "'equal weight'. Start small and read loss_breakdown in history.jsonl. "
-            "A nonzero weight also retains conf_track_multi per anchor, whose "
-            "marginal cost is unmeasured in THIS trainer against 20 GiB of "
-            "headroom; a 6-step smoke at the committed window settles it."
+            "The forward computes conf_track_multi at any weight -- one fp32 value "
+            "per output row and pixel, about 35 MiB at the committed "
+            "48-observation window, fewer rows under --merge_synchronized_slots "
+            "-- and the step holds it until each head pass's backward has "
+            "returned. At weight 0 nothing backwards it, so that hold also keeps "
+            "the track head's per-row checkpoints alive, with the four "
+            "motion-decoder outputs they recompute from (about 1.07 GiB fp32 at "
+            "that window) and one recomputed confidence map per row, through the "
+            "decoder's backward (and, on a step without a cut, the encoder's). A "
+            "nonzero weight frees both with the head's backward and adds only "
+            "the term's sparse tensors and, during that backward, dense "
+            "gradients about twice conf_track_multi's size, so the term is no "
+            "memory risk."
         ),
     )
     training.add_argument(
@@ -3294,10 +3349,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     training.add_argument(
-        "--precision", choices=("32", "16-mixed", "bf16-mixed"), default="bf16-mixed"
+        "--precision",
+        choices=("32", "16-mixed", "bf16-mixed"),
+        default="bf16-mixed",
+        help=(
+            "CUDA autocast of the forward passes: bf16-mixed (bfloat16), "
+            "16-mixed (float16 with a GradScaler, whose skip of an overflowing "
+            "step never runs: the finite-gradient check stops the run first) or "
+            "32 (no autocast). A --resume that changes it is refused, and so is "
+            "16-mixed under WORLD_SIZE > 1 (default: %(default)s)"
+        ),
     )
-    training.add_argument("--seed", type=int, default=0)
-    training.add_argument("--save_every", type=int, default=1000)
+    training.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help=(
+            "Seeds Python's, NumPy's and torch's global RNGs and the time-index "
+            "table's orthogonal init. With --scene_pool it also seeds the sampler "
+            "unless --sampler_seed is given, and a --resume refuses a changed "
+            "sampler seed (default: %(default)s)"
+        ),
+    )
+    training.add_argument(
+        "--save_every",
+        type=int,
+        default=1000,
+        help=(
+            "Write train_state.pt every this many micro-steps, at the next "
+            "optimizer-step boundary under --grad_accum. The run's end, or a stop "
+            "on SIGUSR1/SIGTERM, writes it too, but an exception or guard abort "
+            "does not; 0 leaves only that last write, so a run that aborts writes "
+            "no train_state.pt (default: %(default)s)"
+        ),
+    )
     training.add_argument(
         "--resume",
         help=(
@@ -3319,21 +3404,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--encoder_local_checkpointing",
         action="store_true",
         help=(
-            "Also activation-checkpoint the encoder's local-attention blocks -- "
-            "26 of the 40 at alt_start=13, and the bulk of the retained encoder "
-            "activations. The 14 global-attention blocks are already "
-            "checkpointed in training mode whether this is set or not. "
-            "Recomputing costs one extra forward over those 26 blocks, which is "
-            "about 65%% of one encoder forward -- NOT 65%% of a step: a step is "
-            "forward plus a backward running roughly twice forward, across the "
-            "motion decoder, DPT head, track head and camera head as well, so "
-            "the step-level cost is a small fraction of that. May be switched on "
+            "Also activation-checkpoint the encoder's local-attention blocks, "
+            "26 of the 40 at alt_start=13. In training only the 13 after block 13 "
+            "hold a graph (all 26 under --depth_input, whose patch embedding "
+            "trains), and they hold most of what the encoder retains: measured on "
+            "CPU in fp32 with the full ViT-g on two frames of 280 x 504 (height x "
+            "width), without --depth_input (which frees more), retained "
+            "activations fell from 1973 to 296 MiB, about 6.7x. Under the default "
+            "bf16-mixed, at the default 48-observation window, an estimated 4-5x: "
+            "the checkpointed inputs stay fp32 while most of what those blocks "
+            "saved is bf16 (not measured on CUDA). The 14 global-attention blocks "
+            "are already checkpointed in training mode whether this is set or "
+            "not. Recomputing costs one extra forward over the blocks that hold a "
+            "graph: under a third of one encoder forward (under two thirds with "
+            "--depth_input), and less the more observations a step holds, since a "
+            "local block attends within its frame and a global one across all of "
+            "them -- by FLOP count about an eighth at the default 48-observation "
+            "window of 378 x 504 frames (a quarter with --depth_input). NOT of a "
+            "step: a step is forward plus a backward "
+            "running roughly twice forward, across the motion decoder and track "
+            "head as well (the depth head, DualDPT, and the camera head add a "
+            "forward only, outside the geometry preset), so the step-level cost "
+            "is a small fraction of that. May be switched on "
             "across a --resume, which warns and continues rather than refusing, "
             "so an out-of-memory run can be rescued from its last checkpoint "
             "instead of restarted. Off, the default, is exactly today's behaviour"
         ),
     )
-    training.add_argument("--scene_cache", type=int, default=1)
+    training.add_argument(
+        "--scene_cache",
+        type=int,
+        default=1,
+        help=(
+            "How many built training windows to keep for reuse, keyed on scene, "
+            "cameras, times and world transform and evicted oldest first; at "
+            "least 1. run_summary.json counts the hits and misses "
+            "(default: %(default)s)"
+        ),
+    )
     training.add_argument(
         "--collective_timeout_minutes",
         type=int,
@@ -3389,7 +3497,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "every view and indexes the record's own (default: %(default)s)"
         ),
     )
-    training.add_argument("--size", type=int, default=512)
+    training.add_argument(
+        "--size",
+        type=int,
+        default=512,
+        help=(
+            "Working resolution, cut as upstream's load_images cuts it: above 392 "
+            "the long side is resized to this and the frame centre-cropped to "
+            "whole 14-pixel patches, a square frame to 4:3 (504 wide by 378 high "
+            "at 512). That 4:3 crop exists only when size // 14 is a multiple of "
+            "4, so on a square frame (Kubric's are) any other size above 392, 518 "
+            "included, raises at the first square-frame load and stops the run. "
+            "At 392 or below the short side is resized to it and the crop is "
+            "square. Every scene the run loads uses it (default: %(default)s)"
+        ),
+    )
     training.add_argument(
         "--min_shared_queries",
         type=int,
@@ -6197,8 +6319,9 @@ def main() -> None:
     # are built with the Kubric provider's settings, flag for flag -- the
     # working size, the track-pool guard, the depth cap (Kubric's applied by its
     # loader, the clips' by the provider), the anchor spec and the geometry
-    # inputs. The held-out set and the benchmark below keep the Kubric
-    # provider.
+    # inputs. The --val_scenes_file held-out set below keeps the Kubric
+    # provider; a benchmark clip set has its own, opened by _open_benchmark
+    # before the model loads.
     training_provider = provider
     if args.extra_pool is not None:
         from arc.training.scene_provider import (

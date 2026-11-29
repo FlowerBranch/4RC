@@ -588,8 +588,8 @@ class Arc(
         shipped behaviour and leaves the forward and the gradients exactly as
         they were.
 
-        Here rather than in the drivers so the `backbone.pretrained` path is
-        written once: two trainers and the tests set this, and an attribute
+        Here rather than in the trainer so the `backbone.pretrained` path is
+        written once: the trainer and the tests set this, and an attribute
         assigned through the wrong handle would silently do nothing.
         """
 

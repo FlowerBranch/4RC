@@ -393,14 +393,16 @@ def test_the_written_npz_carries_exactly_what_the_cluster_scorer_reads(tmp_path)
 
     assert gt_f.shape == pred_f.shape
     assert vis_f.shape == gt_f.shape[:2]
-    # score_joint additionally reads occ and query_points, and inverts occ.
+    # score.py and score_joint.py write occ (inverting their own for evaluate_3dpt)
+    # and query_points; score_curve.py reads query_points and conf, never occ.
     assert set(loaded.files) == set(PREDICTION_KEYS)
     assert loaded["occ"].dtype == bool
     assert (~loaded["occ"]).shape == visible_any.shape
     assert loaded["query_points"].shape == (gt.shape[1], 4)
-    # conf, tau, confidence_alpha and tau_distance_m are ours, not the scorers'.
-    # np.load ignores a key nothing indexes, which is what keeps the five reads
-    # transcribed above working unchanged against the wider bundle.
+    # conf, tau, confidence_alpha and tau_distance_m are ours, outside the five-key
+    # schema: score_official.py reads none of them, and score_curve.py reads conf
+    # and tau. np.load ignores a key its reader does not index, which is what keeps
+    # the five reads transcribed above working unchanged against the wider bundle.
     assert loaded["conf"].dtype == np.float32
     assert loaded["conf"].shape == visible_any.shape
     for scalar in ("tau", "confidence_alpha", "tau_distance_m"):
@@ -490,7 +492,8 @@ def test_the_reference_threshold_is_the_implied_error_at_the_recorded_distance(t
     """tau is the channel's own calibration, not a quantile of it.
 
     `conf* = alpha/err` is the confidence term's optimum, so a point's implied error
-    is `alpha/conf` and calling it occluded past `d` metres is `conf <= alpha/d`.
+    is `alpha/conf` -- a Huber value at the training knee, not a distance -- and
+    calling it occluded where that exceeds `d` is `conf < alpha/d`.
     Asserted against a literal, and re-derived from the two scalars the file stores,
     because `d` is unrecoverable from a bundle that records only tau.
     """
@@ -573,11 +576,14 @@ def test_the_stored_occlusion_is_exactly_recomputable_from_the_stored_confidence
 
 
 def test_a_non_finite_confidence_reads_as_occluded_rather_than_visible(tmp_path):
-    """numpy sends `nan < tau` to False, and the scorer inverts `occ` into visibility.
+    """numpy sends `nan < tau` to False, so `occ = conf < tau` would call a NaN visible.
 
-    The naive rule therefore turns a confidence that overflowed `expp1` into "the
-    model confidently called this point visible". A NaN is the absence of a call.
-    `+inf` is not -- it is a real, enormous confidence, and stays visible.
+    A reader that follows the schema inverts `occ` into visibility, and the trainer's
+    `predicted_occluded_fraction` is the mean of `occ`; no cluster scorer reads `occ`
+    from a file (score_curve.py's own `conf >= tau` already calls a NaN not visible).
+    The naive rule therefore turns a NaN confidence into "the model confidently
+    called this point visible". A NaN is the absence of a call. `+inf` is not -- it
+    is a real, enormous confidence, and stays visible.
     """
 
     bundle = _bundle(time_count=1, track_count=2)
@@ -590,12 +596,13 @@ def test_a_non_finite_confidence_reads_as_occluded_rather_than_visible(tmp_path)
 
 
 def test_a_run_with_no_resolved_alpha_omits_occlusion_entirely(tmp_path):
-    """A `--confidence_weight 0` run has no alpha, hence no operating point.
+    """At `--confidence_weight 0`, `--confidence_alpha auto` never resolves an alpha.
 
-    Absence, not an all-occluded array: the cluster's `score_curve.py` guards on the
-    five legacy keys and otherwise indexes `z["occ"]` unguarded, so an all-occluded
-    bundle would be scored and would report OA near the 10.6% base rate beside real
-    numbers. `conf` still ships, so the file stays sweepable.
+    Absence, not an all-occluded array: a reader that takes the five-key schema's
+    `occ` as given would score an all-occluded bundle and report OA near the 10.6%
+    base rate beside real numbers. `conf` still ships, so the file stays sweepable:
+    the cluster's `score_curve.py` thresholds it at a `--tau` given on its command
+    line, and skips the bundle for its NaN `tau` without one.
     """
 
     arrays = build_prediction_arrays(**_bundle(confidence_alpha=None))
@@ -609,19 +616,19 @@ def test_a_run_with_no_resolved_alpha_omits_occlusion_entirely(tmp_path):
     assert set(loaded.files) == set(UNTHRESHOLDED_PREDICTION_KEYS)
 
 
-def test_an_unthresholded_bundle_trips_the_cluster_scorers_own_missing_key_branch(
+def test_an_unthresholded_bundle_lacks_exactly_occ_from_the_five_key_schema(
     tmp_path,
 ):
-    """Asserted against a transcription of `score_curve.py`, not our own key tuple.
+    """Asserted against the five-key schema written out by hand, not our key tuple.
 
     Checking our constant against our constant cannot fail for the reason omission
-    exists. This is that file's guard, copied by hand:
-
-        missing = {"pred","gt","occ","query_points","gt_vis_any"} - set(z.files)
-        if missing: print(... "skipping"); continue
-
-    so the bundle must be skipped with a message, and any consumer that reaches past
-    the guard must get a KeyError naming the key rather than a scorable array.
+    exists. The five keys are what the cluster's `score.py` writes. No cluster scorer
+    reads `occ` from a file, so this guards a hypothetical reader of that schema: one
+    that checks for the five keys must find `occ`, and only `occ`, missing, and one
+    that reads `occ` anyway must get a KeyError naming the key rather than a
+    scorable array. (The cluster's `score_curve.py` does not read `occ`: without a
+    `--tau` on its command line it skips this bundle because its `tau` is NaN, and
+    with one it scores the bundle's `conf` at that `--tau`.)
     """
 
     path = write_scene_predictions(

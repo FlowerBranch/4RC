@@ -1133,7 +1133,9 @@ def test_temporal_freeze_flags_train_exactly_the_enabled_injections():
 @pytest.mark.parametrize("mode", ["temporal_tracking", "temporal_tracking_global_attention"])
 def test_the_refine_flag_trains_exactly_the_refiner(mode):
     """The refiner's fork of the landmine-4 pin, by NAME in both directions,
-    under every temporal preset the trainer can run.
+    under the two track-only presets. Under the geometry preset, which the
+    trainer also runs with the refiner, it is priced by count instead, in
+    test_point_loss's test_the_geometry_preset_prices_the_injections_and_the_refiner.
 
     It rides INSIDE motion_decoder, whose blanket unfreeze the preset performs,
     so a set_freeze that forgot the by-name re-freeze would leave it trainable

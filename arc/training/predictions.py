@@ -5,24 +5,37 @@ not this one, so the trainer emits files and a companion job scores them.  That
 split is why the schema matters more than usual: a file that looks scorable and
 is not costs a whole eval cycle to discover.
 
-The consumers, all in the cluster repository:
+The schema and the four cluster scorers that write or read it, all in the cluster
+repository (whose ``triton/arrow/bundle.py`` also writes this module's nine keys, from
+ARROW's outputs, with a fixed ``tau`` and NaN ``confidence_alpha`` and
+``tau_distance_m``):
 
+* ``score.py`` / ``score_joint.py`` write the five-key schema this file extends
+  (``pred``, ``gt``, ``occ``, ``query_points``, ``gt_vis_any``) from 4RC's own
+  inference outputs, and pass ``evaluate_3dpt(gt, gt_vis_any, pred, ~occ, ...)``
+  -- note the scorer wants predicted **visibility**, so the schema stores
+  occlusion and the scorer inverts it.  A reader that follows the schema inverts
+  ``occ`` the same way, so storing visibility in it would silently invert every
+  occlusion metric such a reader computes, as it would the trainer's own
+  ``predicted_occluded_fraction`` (the mean of this module's ``occ``); none of
+  these scorers reads ``occ`` from a file.
 * ``score_official.py`` reads ``gt``, ``pred`` and ``gt_vis_any``, selects the
   points visible at frame 0 (``gt_vis_any[0]``), and runs upstream's
   ``compute_average_pts_within_thresh`` on that subset.
-* ``score.py`` / ``score_joint.py`` pass ``evaluate_3dpt(gt, gt_vis_any, pred,
-  ~occ, ...)`` -- note the scorer wants predicted **visibility**, so this file
-  stores occlusion and the scorer inverts it.  Storing visibility here would
-  silently invert every occlusion metric.
-* ``score_curve.py`` guards on the five keys above and skips a scene that lacks
-  any of them, which is load-bearing here -- see "no operating point" below.
+* ``score_curve.py`` scores these files.  It skips one without ``conf`` (a
+  five-key file from before the confidence contract) or without any of ``pred``,
+  ``gt``, ``query_points`` and ``gt_vis_any``, and thresholds ``conf`` itself at
+  ``--tau``, else at the file's own ``tau``, skipping a file whose ``tau`` is NaN
+  when no ``--tau`` is given -- see "no operating point" below.  It never reads
+  ``occ``.
 
 ``conf`` is the artifact; ``occ`` is one operating point on it
 -------------------------------------------------------------
 
 ``occ`` used to be ``~gt_vis_any``: ground truth, inverted, written into the slot
-reserved for a prediction.  Every AJ, OA and delta_avg figure produced from those
-files was therefore scored with **oracle visibility**, and the track head's
+reserved for a prediction.  Every AJ and OA figure produced from those files was
+therefore scored with **oracle visibility** (delta_avg masks on the ground-truth
+occlusion alone, so it stands), and the track head's
 confidence channel was read by no metric at all.
 
 What this module writes now is the raw per-``(T,N)`` confidence, and *thresholding
@@ -44,7 +57,10 @@ The reference threshold
 Minimising the confidence term ``conf * err - alpha * log(conf)`` over ``conf``
 gives ``conf* = alpha / err`` (see :func:`arc.training.losses.resolve_confidence_alpha`),
 so a point's *implied* error is ``alpha / conf``, and calling it occluded when that
-implied error exceeds ``d`` metres is exactly ``conf <= alpha / d``.
+implied error exceeds ``d`` is exactly ``conf < alpha / d``.  ``err`` is the
+sample's Huber value at ``--huber_delta_m``, averaged over the three axes, so ``d``
+is a Huber value too, not a distance: at the default 5 cm knee, 0.10 is reached
+near 2 m of error on each axis, not at 10 cm.
 
 A quantile rule -- "tau is the median confidence of the step" -- was considered and
 rejected.  The ground-truth occlusion rate on this held-out set is 10.6%, so a
@@ -61,15 +77,17 @@ learned scale, reused unchanged at inference.  A per-step quantile over samples
 selected by ground-truth visibility would not be.  The test of any future variant
 is whether it could run on an unlabelled video.
 
-**An inert default threshold on the first real run is expected, not a bug.**  The
-one archived run that resolved an alpha did so at ``1.0624757247242371``; at
+**An inert default threshold on the first real run is expected, not a bug.**  One
+archived run resolved its alpha at ``1.0624757247242371``; at
 ``d = 0.10`` that puts tau at 10.6, below the p05 near 36 that
 ``arc.training.diagnostics`` records for the channel.  So the default ``occ`` may
-be all-visible and ``predicted_occluded_fraction`` at or near zero.  That is the
-confidence channel being barely supervised, not this file misbehaving.  **Do not
-tune ``d`` to make the number look better** -- it is a physical distance threshold,
-and 0.10 aligns with the benchmark's own Jaccard thresholds.  Sweep tau over
-``conf`` instead; that is what ``conf`` is stored for.
+be all-visible and ``predicted_occluded_fraction`` at or near zero.  That follows
+from where ``d`` sits, not only from a barely supervised channel: at the term's
+optimum ``conf = alpha/err``, the default calls a point occluded only once its
+own Huber error passes 0.10, about 2 m on each axis.  It is not this file
+misbehaving.  **Do not
+tune ``d`` to make the number look better** -- sweep tau over ``conf`` instead;
+that is what ``conf`` is stored for.
 
 When there is no operating point
 --------------------------------
@@ -78,11 +96,13 @@ When there is no operating point
 ``--confidence_weight 0`` run never resolves one.  Such a run writes
 ``confidence_alpha`` and ``tau`` as NaN and **omits ``occ`` entirely**.
 
-Absence, not a sentinel.  An all-occluded array would pass every gate the cluster
-scorers have -- ``score_curve.py`` would score it and report OA near 10.6% beside
-real numbers, which is the same silently-wrong number this module exists to stop
-producing.  With the key absent, that guard skips the scene with a message and any
-unguarded ``z["occ"]`` raises ``KeyError`` naming the key.
+Absence, not a sentinel.  The five-key schema presents ``occ`` as the prediction,
+so a reader that takes it as given would score an all-occluded array and report
+OA near 10.6% beside real numbers, the same kind of silently wrong figure this
+module exists to stop producing.  With the key absent, any unguarded ``z["occ"]``
+raises ``KeyError`` naming the key.  ``score_curve.py`` never reads ``occ``: it
+skips such a file with a message because its ``tau`` is NaN, and scores its
+``conf`` at a ``--tau`` given on its command line.
 
 Recomputing ``occ`` downstream
 ------------------------------
@@ -105,10 +125,13 @@ Two details that are easy to get wrong and impossible to notice afterwards:
   ``0, 1, 2`` here.  Writing the original times instead shifts every query onto
   the wrong row of ``gt``.
 * ``occ`` and ``conf`` are per (timestep, track) and must cover every covered
-  timestep, not only the supervised ones -- the scorer indexes them positionally
-  against ``gt``.  A timestep's cameras are reduced into ``conf`` with **max**,
-  mirroring the ``any`` that reduces them into ``gt_vis_any`` and matching the
-  cluster scorer's own ``~(max over cameras of conf > tau)``.
+  timestep, not only the supervised ones -- score_curve.py indexes ``conf``
+  positionally against ``gt``, and ``occ`` is ``conf`` thresholded, so it shares
+  that layout.  A timestep's cameras are reduced into ``conf`` with **max** (under
+  ``--merge_synchronized_slots`` the head already emits one ``conf`` per time, so
+  the writer reduces nothing), mirroring the ``any`` that reduces them into
+  ``gt_vis_any`` and matching the camera max in score_joint.py's own
+  ``~(max over cameras of conf > tau)``.
 """
 
 from __future__ import annotations
@@ -117,8 +140,9 @@ from pathlib import Path
 
 import numpy as np
 
-# The exact key set both scorers expect, then ours. Named once so the writer and
-# its test assert against one definition rather than two hand-copied lists.
+# The cluster's five-key schema (score.py writes it), then ours. Named once so the
+# writer and its test assert against one definition rather than two hand-copied
+# lists.
 PREDICTION_KEYS = (
     "pred",
     "gt",
@@ -133,12 +157,16 @@ PREDICTION_KEYS = (
 
 # What a run with no resolved `confidence_alpha` writes: everything but `occ`,
 # which such a run has no threshold to compute. Absence rather than a sentinel --
-# an unguarded `z["occ"]` in the cluster's scorers must raise rather than score an
-# all-occluded array.
+# a reader that indexes `z["occ"]` must raise rather than score an all-occluded
+# array; no cluster scorer reads `occ` from a bundle (score_curve.py thresholds
+# `conf` itself).
 UNTHRESHOLDED_PREDICTION_KEYS = tuple(key for key in PREDICTION_KEYS if key != "occ")
 
-# The distance at which the confidence term's implied error `alpha/conf` is called
-# an occlusion. A module constant and not a flag: sweeping tau over the stored
+# The value of the confidence term's implied error `alpha/conf` above which a
+# point is called occluded. Not a distance, whatever this name and the stored
+# `tau_distance_m` say: `alpha/conf` is a Huber value, so at the default 5 cm knee
+# 0.10 is reached near 2 m of error on each axis (see the module docstring). A
+# module constant and not a flag: sweeping tau over the stored
 # `conf` is algebraically the same as sweeping this at fixed alpha, so a flag would
 # be a second control surface for one quantity and a way for two runs to differ
 # invisibly.
