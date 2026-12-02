@@ -808,7 +808,12 @@ def test_a_resume_that_changes_a_newly_stored_setting_is_refused(tmp_path, key, 
         if key == "base_weights"
         else "pass " + " ".join(train_cli._flag_tokens(key, before))
     )
-    assert f"one run; {remedy}, or start a fresh run" in str(refused.value)
+    # The way out is a new run in a directory of its own: in this one, a run
+    # without --resume is refused as a used directory.
+    assert (
+        f"one run; {remedy}, or start a fresh run without --resume, in another --output_dir"
+        in str(refused.value)
+    )
     assert train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{key: before})) == []
 
 
@@ -2172,6 +2177,9 @@ def test_a_training_run_refuses_a_missing_resume_or_held_out_root_before_the_loa
     def paths(resume=None, root=None, **held_out):
         return SimpleNamespace(
             resume=resume,
+            # A directory no run has used: the used-directory refusal is
+            # test_main_refuses_a_bad_training_path_before_the_model_loads's.
+            output_dir=str(tmp_path / "out"),
             val_data_root=root,
             **{
                 "val_scenes_file": "val.json" if root is not None else None,
@@ -2230,6 +2238,8 @@ def test_a_training_run_refuses_a_missing_resume_or_held_out_root_before_the_loa
         ("val_data_root", "is not a directory"),
         ("checkpoint_dir", "holds no model.safetensors"),
         ("unreadable_weights", "Permission denied"),
+        ("used_output_dir", "already holds train_state.pt, another run's resume point"),
+        ("used_history", "already holds a history.jsonl from a run that left no checkpoint"),
     ],
 )
 def test_main_refuses_a_bad_training_path_before_the_model_loads(
@@ -2239,7 +2249,10 @@ def test_main_refuses_a_bad_training_path_before_the_model_loads(
     is stubbed to fail the test. A missing --resume, a missing --val_data_root,
     a --checkpoint_dir without the weights file and one whose weights this user
     cannot read each end at the command line with the parser's exit code,
-    before any load."""
+    before any load. So does a run without --resume into an --output_dir that
+    holds another run: its train_state.pt, which the run would overwrite at
+    its first save (the refusal names the --resume to pass), or the
+    history.jsonl of a run that left no checkpoint."""
 
     from test_manifest_plan import _write_manifest
 
@@ -2259,7 +2272,15 @@ def test_main_refuses_a_bad_training_path_before_the_model_loads(
         ],
         "checkpoint_dir": [],
         "unreadable_weights": [],
+        "used_output_dir": [],
+        "used_history": [],
     }[case]
+    if case == "used_output_dir":
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "train_state.pt").write_bytes(b"another run")
+    if case == "used_history":
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "history.jsonl").write_text('{"step": 0}\n')
     monkeypatch.setattr(
         train_cli.Arc,
         "from_pretrained",
@@ -2281,7 +2302,70 @@ def test_main_refuses_a_bad_training_path_before_the_model_loads(
         train_cli.main()
 
     assert exit_info.value.code == 2
-    assert message in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert message in error
+    if case == "used_output_dir":
+        assert f"pass --resume {tmp_path / 'out' / 'train_state.pt'} to continue that run" in error
+
+
+def test_a_fresh_run_reaches_the_load_in_an_output_dir_without_another_run(
+    tmp_path, monkeypatch
+):
+    """What the used-directory refusal leaves alone: a directory holding only
+    what a plan pass writes (plan.json) and an empty history.jsonl reaches the
+    model load, and a --resume into its own run's directory, train_state.pt
+    and history.jsonl included, passes the path check."""
+
+    import random
+
+    from test_manifest_plan import _write_manifest
+
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", [_record(step=0)])
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "plan.json").write_text("{}")
+    (out / "history.jsonl").write_text("")
+    _stub_mvtracker(monkeypatch, scenes=["0000"])
+    monkeypatch.setattr(train_cli, "install_signal_handlers", lambda: None)
+
+    def load(*args, **kwargs):
+        raise _ModelLoad
+
+    monkeypatch.setattr(train_cli.Arc, "from_pretrained", load)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--manifest", str(manifest),
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(out),
+        ],
+    )
+    states = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    try:
+        with pytest.raises(_ModelLoad):
+            train_cli.main()
+    finally:
+        random.setstate(states[0])
+        np.random.set_state(states[1])
+        torch.set_rng_state(states[2])
+
+    (out / "train_state.pt").write_bytes(b"this run")
+    (out / "history.jsonl").write_text('{"step": 0}\n')
+    train_cli._check_training_paths(
+        SimpleNamespace(
+            resume=str(out / "train_state.pt"),
+            output_dir=str(out),
+            val_scenes_file=None,
+            eval_benchmark_clips=None,
+            eval_every=500,
+            val_data_root=None,
+        )
+    )
 
 
 # What MVTracker's loader raises building a pool it cannot read, for the stub

@@ -3118,7 +3118,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "eval/track/launch.py refuse a different base the same way"
         ),
     )
-    training.add_argument("--output_dir", help="Checkpoints, logs and run_summary.json")
+    training.add_argument(
+        "--output_dir",
+        help=(
+            "Checkpoints, logs and run_summary.json. A run without --resume "
+            "refuses one that already holds another run's train_state.pt or a "
+            "non-empty history.jsonl, which it would overwrite or append to"
+        ),
+    )
     training.add_argument(
         "--num_steps",
         type=int,
@@ -6325,6 +6332,10 @@ _RESUME_CONSEQUENCE = (
     "continues, and report it as one run"
 )
 
+# The way out of every refused resume: a new run, in a directory of its own,
+# since _check_training_paths refuses a run without --resume in the old one.
+_FRESH_RUN = "start a fresh run without --resume, in another --output_dir"
+
 
 def _flag_tokens(key: str, value) -> list[str]:
     """The argv that sets flag ``--key`` back to a stored ``value``.
@@ -6424,8 +6435,7 @@ def check_resume_payload(payload: dict, args, *, plans) -> list[str]:
             f"--resume checkpoint was trained under --freeze_mode {trained_mode} "
             f"but this invocation has --freeze_mode {args.freeze_mode}: its patch "
             "holds that preset's trainable tensors, so it cannot continue under "
-            f"another; pass --freeze_mode {trained_mode}, or start a fresh run "
-            "without --resume"
+            f"another; pass --freeze_mode {trained_mode}, or {_FRESH_RUN}"
         )
     settings = payload.get("settings") or {}
     lines = check_resume_settings(settings, args)
@@ -6488,7 +6498,7 @@ def check_resume_settings(stored: dict, args) -> list[str]:
                     f"--resume checkpoint carries no stored {key!r}, and its "
                     "absence does not resolve to a single value, so this "
                     "invocation cannot verify the resumed run would continue "
-                    "the same stream; start a fresh run without --resume"
+                    f"the same stream; {_FRESH_RUN}"
                 )
             implied = _RESUME_SETTINGS_ABSENT_DEFAULTS[key]
             if current[key] != implied:
@@ -6497,16 +6507,14 @@ def check_resume_settings(stored: dict, args) -> list[str]:
                     f"continues was necessarily {key}={implied!r} -- no other "
                     "value existed when it was written -- but this invocation "
                     f"has {key}={current[key]!r}. {_RESUME_CONSEQUENCE}; "
-                    f"{_resume_remedy(key, implied, current[key])}, or start a "
-                    "fresh run without --resume"
+                    f"{_resume_remedy(key, implied, current[key])}, or {_FRESH_RUN}"
                 )
             continue
         if stored[key] != current[key]:
             raise RuntimeError(
                 f"--resume checkpoint carries {key}={stored[key]!r} but this "
                 f"invocation has {key}={current[key]!r}. {_RESUME_CONSEQUENCE}; "
-                f"{_resume_remedy(key, stored[key], current[key])}, or start a "
-                "fresh run without --resume"
+                f"{_resume_remedy(key, stored[key], current[key])}, or {_FRESH_RUN}"
             )
     lines = []
     if unverified:
@@ -6577,7 +6585,7 @@ def check_resume_manifest(stored: dict, args, *, step: int, plans) -> list[str]:
             f"--resume checkpoint carries manifest_records={previous!r} but this "
             f"invocation has manifest_records={current!r}: one replays a manifest "
             "and the other samples a pool, so the stream would change while the "
-            "step counter continues; start a fresh run without --resume"
+            f"step counter continues; {_FRESH_RUN}"
         )
     trained = previous["planned"]
     # The rows the run planned from, kept by --max_records or by a copy of the
@@ -6621,8 +6629,7 @@ def check_resume_manifest(stored: dict, args, *, step: int, plans) -> list[str]:
             f"invocation's --manifest has manifest_records={current!r}, whose "
             f"{len(plans)} planned steps do not start with the {trained} the "
             "run's manifest planned, so the stream the run was replaying would "
-            f"change while the step counter continues. {remedy}. Or start a "
-            "fresh run without --resume"
+            f"change while the step counter continues. {remedy}. Or {_FRESH_RUN}"
         )
     if step > trained and len(plans) > trained:
         raise RuntimeError(
@@ -6630,8 +6637,7 @@ def check_resume_manifest(stored: dict, args, *, step: int, plans) -> list[str]:
             "its manifest planned, so the run wrapped and trained its first "
             f"steps again; the {len(plans) - trained} steps planned since would "
             "replace those repeats (plans[step % len(plans)]) and change steps it "
-            f"already trained. To continue it, {run_rows}; or start a fresh run "
-            "without --resume"
+            f"already trained. To continue it, {run_rows}; or {_FRESH_RUN}"
         )
     stored_cap = stored.get("max_records", cap)
     cap_note = "" if stored_cap == cap else f"; --max_records {stored_cap} -> {cap}"
@@ -6920,16 +6926,41 @@ def _sampler_from_manifest_action(args, parser, plan_kwargs) -> bool:
 
 def _check_training_paths(args) -> None:
     """The paths a training run reads and a plan does not, checked before
-    anything opens them.
+    anything opens them, and an --output_dir that already holds another run.
 
     Not in _validate_args: a --plan_only pass loads no model, so it gains
     nothing from them and must not depend on them.
+
+    A run without --resume starts at step 0. In a directory that holds
+    another run it would replace that run's train_state.pt -- its only resume
+    point -- at its first save, and append a second curve from step 0 to its
+    history.jsonl. A continuation that forgot its --resume does exactly that,
+    silently, so it is refused here instead. Only the launch is refused:
+    open_step_history still keeps and appends to what a direct caller hands it.
     """
 
     if args.resume is not None and not Path(args.resume).is_file():
         raise ValueError(f"--resume {args.resume} is not a file")
     if _reads_held_out_list(args) and not Path(args.val_data_root).is_dir():
         raise ValueError(f"--val_data_root {args.val_data_root} is not a directory")
+    if args.resume is None:
+        output_dir = Path(args.output_dir)
+        state = output_dir / "train_state.pt"
+        history = output_dir / "history.jsonl"
+        if state.is_file():
+            raise ValueError(
+                f"--output_dir {output_dir} already holds train_state.pt, another "
+                "run's resume point, which this run would overwrite at its first "
+                f"save: pass --resume {state} to continue that run, or another "
+                "--output_dir"
+            )
+        if history.is_file() and history.stat().st_size > 0:
+            raise ValueError(
+                f"--output_dir {output_dir} already holds a history.jsonl from a "
+                "run that left no checkpoint, which this run would append a "
+                "second curve to, beside that run's eval/ folders: pass another "
+                "--output_dir, or move this one aside"
+            )
 
 
 def _checked_resume_step(args, plans) -> int:
