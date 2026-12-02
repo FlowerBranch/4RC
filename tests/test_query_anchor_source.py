@@ -757,7 +757,7 @@ def test_a_checkpoint_predating_the_training_anchor_source_resumes_as_predicted(
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
     del stored["query_anchor_source"]
 
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path)) == []
     for source in _GROUND_TRUTH_SOURCES:
         with pytest.raises(RuntimeError, match="predates 'query_anchor_source'"):
             train_cli.check_resume_settings(

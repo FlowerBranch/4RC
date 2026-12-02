@@ -76,6 +76,7 @@ import torch.distributed as dist
 
 from arc.croco.utils.misc import get_rank, get_world_size, is_main_process
 from arc.models.arc.arc import Arc
+from arc.training.checkpoint import base_weights_identity
 from arc.training.data_parallel import (
     DEFAULT_COLLECTIVE_TIMEOUT_MINUTES,
     agree_on_stop,
@@ -96,6 +97,7 @@ from arc.training.manifest_plan import (
     select_times,
 )
 from arc.training.runtime import (
+    TIME_EMBEDDING_DIM,
     accumulate_weighted,
     anchor_confidence_counts,
     anchor_sample_counts,
@@ -117,7 +119,7 @@ from arc.training.runtime import (
     weighted_anchor_total,
 )
 from arc.training.dump_clip import CLIP_POOL_KIND
-from arc.training.dumped_kubric import check_clip
+from arc.training.dumped_kubric import check_clip, compute_image_transform
 from arc.training.sample_manifest import MANIFEST_VERSION, read_manifest
 from arc.training.scene_sampler import (
     DEFAULT_VIEW_COUNT_WEIGHTS,
@@ -1004,7 +1006,7 @@ def train_step(
     # The point term, once per step and before the first head pass. Its
     # gradient lands on DualDPT, CameraDec and the cut, where every anchor's
     # joins it for the one backward_through_cut, and backwarding it here frees
-    # the reconstruction's whole graph before any head graph allocates: DualDPT
+    # the depth and camera paths' graph before any head graph allocates: DualDPT
     # records none for its frozen ray branch. Weighted by the term's weight and
     # the window scale only: it is the step's term, not an anchor's or a pass's.
     # None at --point_weight 0, where nothing is built.
@@ -1016,6 +1018,16 @@ def train_step(
         scaler.scale(point_loss * point_weight * window_scale).backward()
         step_point_loss = float(point_loss.detach().item())
         del point_loss
+    # Nothing reads the reconstruction past this point: its readers are the
+    # Sim(3) fit, the anchor gather, the refiner's cloud and the point term,
+    # all above. Dropped here rather than after backward_through_cut, where
+    # every head pass and the encoder's backward would run beside it. Under
+    # every preset it holds its values, about 5.3 MiB per observation at
+    # 378 x 504, most of them the ray branch's four levels. Under the geometry
+    # preset it also holds depth_conf's graph: no loss reads the channel, so the
+    # point backward never ran its own exp node, which saves one fp32 map per
+    # observation (about 35 MiB at 48).
+    del recon
 
     stats = None
     step_loss = None
@@ -1268,7 +1280,7 @@ def train_step(
         loss_breakdown = None
 
     backward_through_cut(cut_pairs)
-    del cut_feats, cut_pairs, feats, recon, images
+    del cut_feats, cut_pairs, feats, images
     # The ternary binds `norms` on both paths for the unbound-name gate
     # (tests/test_static_analysis.py).
     norms = (
@@ -1653,11 +1665,12 @@ def evaluate_held_out(
                     iteration_position_losses = None
                 else:
                     # Popped, not read: `raw` is the stack's only holder, and
-                    # nothing after this block reads it -- confidence_stats,
-                    # the shuffled arm and _prediction_columns read track_multi
-                    # and conf_track_multi (L1247, L1255, L1273). The shuffled
-                    # forward below returns a stack of its own, so this one
-                    # must be gone by then or the two are resident together.
+                    # nothing after this block reads it. What reads `raw` below
+                    # -- confidence_stats, _prediction_columns, _eval_anchor_rows
+                    # and visual_geometry -- reads the final fields and the
+                    # reconstruction, never the stack. The shuffled forward
+                    # below returns a stack of its own, so this one must be
+                    # gone by then or the two are resident together.
                     stacked = raw.pop("track_multi_iterations")
                     # Zero-tolerance allclose with equal_nan, not torch.equal:
                     # the final slice and track_multi are the same values, and
@@ -1665,8 +1678,8 @@ def evaluate_held_out(
                     # at a pixel no correspondence supervises. torch.equal is
                     # False on any NaN, a tensor against its own clone
                     # included, and would turn a non-finite pixel the loss
-                    # tolerates (it guards supervised pixels only,
-                    # sparse_tracking.py:1614) into a fatal wiring error at an
+                    # tolerates (sparse_tracking_loss checks finiteness at
+                    # supervised pixels only) into a fatal wiring error at an
                     # eval boundary. At rtol=atol=0 the comparison is exact:
                     # one ulp apart is False.
                     if stacked.shape[2] != refine_iters or not torch.allclose(
@@ -2879,7 +2892,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Plan only the first N records; for eyeballing a long manifest "
-            "(manifest mode only: a sampled plan is exactly --num_steps long)"
+            "(manifest mode only: a sampled plan is exactly --num_steps long). "
+            "A --resume that changes it is refused; a checkpoint written before "
+            "it was stored resumes with a warning instead"
         ),
     )
     parser.add_argument("--json_out", help="Write the plan report as JSON")
@@ -2999,7 +3014,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     training = parser.add_argument_group("training")
-    training.add_argument("--checkpoint_dir", help="Released 4RC weights to start from")
+    training.add_argument(
+        "--checkpoint_dir",
+        help=(
+            "Released 4RC weights to start from. A --resume compares them by a "
+            "hash of the config.json and model.safetensors the load reads, not "
+            "by the path (a Hub id is compared as given), and refuses a "
+            "different base; a checkpoint written before the hash was stored "
+            "resumes with a warning instead"
+        ),
+    )
     training.add_argument("--output_dir", help="Checkpoints, logs and run_summary.json")
     training.add_argument(
         "--num_steps",
@@ -3121,8 +3145,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Largest total gradient norm, over every trainable parameter at "
             "once, applied once per optimizer step to the gradient averaged over "
             "the --grad_accum window (and across ranks under WORLD_SIZE > 1). "
-            "Must be finite and positive. "
-            "history.jsonl records the norm before clipping as "
+            "Must be finite and positive. A --resume that changes it is refused; "
+            "a checkpoint written before it was stored resumes with a warning "
+            "instead. history.jsonl records the norm before clipping as "
             "gradient_norms.clipped_total (default: %(default)s)"
         ),
     )
@@ -3517,9 +3542,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--dataset_name",
         default="kubric-multiview-v3",
         help=(
-            "Dataset name parsed for depth source and duster variants only. It "
-            "no longer decides which cameras a step sees: the provider loads "
-            "every view and indexes the record's own (default: %(default)s)"
+            "Dataset name MVTracker parses its loading options from -- the depth "
+            "source and depth noise among them. It no longer decides which "
+            "cameras a step sees: the provider loads every view and indexes the "
+            "record's own. A --resume that changes it is refused; a checkpoint "
+            "written before it was stored resumes with a warning instead "
+            "(default: %(default)s)"
         ),
     )
     training.add_argument(
@@ -3531,10 +3559,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "the long side is resized to this and the frame centre-cropped to "
             "whole 14-pixel patches, a square frame to 4:3 (504 wide by 378 high "
             "at 512). That 4:3 crop exists only when size // 14 is a multiple of "
-            "4, so on a square frame (Kubric's are) any other size above 392, 518 "
-            "included, raises at the first square-frame load and stops the run. "
-            "At 392 or below the short side is resized to it and the crop is "
-            "square. Every scene the run loads uses it (default: %(default)s)"
+            "4. At 392 or below the short side is resized to it and the crop is "
+            "square. A size whose crop of a square frame (Kubric's are square) is "
+            "not a whole number of patches on both axes -- above 392, any whose "
+            "size // 14 is not a multiple of 4, 518 included -- is refused when "
+            "the flags are parsed. Every scene the run loads uses it. A --resume "
+            "that changes it is refused; a checkpoint written before it was "
+            "stored resumes with a warning instead (default: %(default)s)"
         ),
     )
     training.add_argument(
@@ -3545,7 +3576,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Skip a step whose scene has a smaller eligible track pool than "
             "(default: %(default)s) -- too small to be worth a step. A real "
             "scene's pool is thousands, so this catches a broken scene rather "
-            "than trimming a distribution"
+            "than trimming a distribution; 0 never skips. A --resume that "
+            "changes it is refused; a checkpoint written before it was stored "
+            "resumes with a warning instead"
         ),
     )
     training.add_argument(
@@ -3611,11 +3644,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Frames in every held-out clip. Caps the held-out window alongside "
             "--observation_budget and --max_time_indices, exactly as a manifest "
             "row's seq_len caps a training step. Loader configuration rather "
-            "than scene data -- MVTracker's Kubric loader crops every evaluation "
-            "clip to this; an --eval_benchmark_clips set crops nothing, so "
-            "each of its scenes must hold at least this many frames and is "
-            "scored on its first ones -- so the window is decided at parse "
-            "time and under "
+            "than scene data -- MVTracker's Kubric loader gives every "
+            "--val_scenes_file scene 24 frames, so a larger value is refused "
+            "there; an --eval_benchmark_clips set crops nothing, so each of its "
+            "scenes must hold at least this many frames and is scored on its "
+            "first ones -- so the window is decided at parse time and under "
             "--plan_only (default: %(default)s)"
         ),
     )
@@ -3761,6 +3794,16 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--observation_budget must be positive")
     if args.grad_accum < 1:
         raise ValueError(f"--grad_accum must be at least 1, got {args.grad_accum}")
+    # Each count on its own first, so the refusal names the flag and the derived
+    # comparison below only ever sees non-negative counts: a warmup between
+    # -grad_accum and 0 derives 0 there and would train with no warmup at all,
+    # and a manifest run of no steps would pass every gate it reports.
+    if args.num_steps < 1:
+        raise ValueError(f"--num_steps must be at least 1, got {args.num_steps}")
+    if args.warmup_steps < 0:
+        raise ValueError(
+            f"--warmup_steps must be non-negative, got {args.warmup_steps}"
+        )
     # The schedule's warmup>=total refusal, but against the DERIVED optimizer
     # counts and at submit time: warmup_cosine_scale would raise the same
     # verdict, but only at the first loop iteration, after the model load and
@@ -3778,6 +3821,15 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--stride must be at least 1")
     if args.max_time_indices < 1:
         raise ValueError("--max_time_indices must be positive")
+    if (
+        args.time_embedding_init == "orthogonal"
+        and args.max_time_indices > TIME_EMBEDDING_DIM
+    ):
+        raise ValueError(
+            f"--max_time_indices {args.max_time_indices} is more rows than the "
+            f"{TIME_EMBEDDING_DIM} mutually orthogonal ones --time_embedding_init "
+            "orthogonal can seed in the encoder's width"
+        )
     if args.min_views < 1:
         raise ValueError("--min_views must be at least 1")
     if not 0 <= args.max_unreplayable_fraction <= 1:
@@ -3786,6 +3838,40 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--max_unsupervisable_fraction must be in [0, 1]")
     if args.max_records is not None and args.max_records < 1:
         raise ValueError("--max_records must be positive")
+    # The guards and the loop's cadences, all read only once steps run, so a
+    # bad value would otherwise surface hours in, or never: a NaN device
+    # fraction switches the headroom guard off, a NaN or negative skip fraction
+    # aborts at the first failed load once 50 steps have run, a skip limit below
+    # 1 acts as 1, and a negative cadence acts as its absolute value (the modulo
+    # fires where -n does), --eval_every's recorded negative.
+    if not 0 < args.max_device_fraction <= 1:
+        raise ValueError(
+            f"--max_device_fraction must be in (0, 1], got {args.max_device_fraction} "
+            "(1 switches the headroom guard off)"
+        )
+    if not 0 <= args.max_scene_skip_fraction <= 1:
+        raise ValueError("--max_scene_skip_fraction must be in [0, 1]")
+    if args.max_consecutive_scene_skips < 1:
+        raise ValueError(
+            "--max_consecutive_scene_skips must be at least 1, got "
+            f"{args.max_consecutive_scene_skips}"
+        )
+    if args.scene_cache < 1:
+        raise ValueError(f"--scene_cache must be at least 1, got {args.scene_cache}")
+    if args.min_shared_queries < 0:
+        raise ValueError(
+            f"--min_shared_queries must be non-negative, got {args.min_shared_queries}"
+        )
+    if args.eval_every < 0:
+        raise ValueError(
+            f"--eval_every must be non-negative (0 switches the held-out eval off), "
+            f"got {args.eval_every}"
+        )
+    if args.save_every < 0:
+        raise ValueError(
+            f"--save_every must be non-negative (0 writes only the last state), "
+            f"got {args.save_every}"
+        )
     if args.observation_budget < args.min_views:
         raise ValueError(
             f"--observation_budget {args.observation_budget} cannot seat even one "
@@ -3921,6 +4007,18 @@ def _validate_args(args: argparse.Namespace) -> None:
     # the sampler's identity once the pool index is read -- before any
     # checkpoint or summary reads it. None IS the answer in manifest mode.
     args.scene_sampler = None
+    # Derived the same way: main() fills in the base weights' identity after
+    # the plan-only return, from the --checkpoint_dir it trains from; a plan
+    # loads no model and carries None.
+    args.base_weights = None
+    # numpy's global seed takes [0, 2**32 - 1], and main() seeds it only after
+    # the plan pass; pool mode refused an out-of-range value above when the
+    # sampler seed defaulted to it.
+    if not 0 <= args.seed <= 2**32 - 1:
+        raise ValueError(
+            f"--seed {args.seed} is outside [0, 2**32 - 1], the range numpy's global "
+            "seed accepts"
+        )
     if (
         not math.isfinite(args.time_embedding_init_scale)
         or args.time_embedding_init_scale <= 0
@@ -3937,6 +4035,36 @@ def _validate_args(args: argparse.Namespace) -> None:
     # NaN -- all after the finite-gradient guard has passed it.
     if not math.isfinite(args.grad_clip) or args.grad_clip <= 0:
         raise ValueError("--grad_clip must be finite and positive")
+    # The knee every term and held-out loss is computed at, and the cosine
+    # floor: the losses and the schedule refuse a bad value themselves, but only
+    # at the first step, after the model load.
+    if not math.isfinite(args.huber_delta_m) or args.huber_delta_m <= 0:
+        raise ValueError("--huber_delta_m must be finite and positive")
+    if not 0 <= args.min_lr_scale <= 1:
+        raise ValueError(f"--min_lr_scale must be in [0, 1], got {args.min_lr_scale}")
+    # What the loader builds every scene with. The size is checked against the
+    # crop every training load applies, Kubric's frames being square: a size
+    # whose square crop is not a whole number of patches on both axes dies at
+    # the first scene build or forward. The depth cap must be a cap: at 0 or
+    # below it zeroes every label depth, and NaN or inf switch it off.
+    try:
+        square = compute_image_transform(
+            1, 1, size=args.size, patch_size=Arc.PATCH_SIZE
+        )
+    except ValueError as error:
+        raise ValueError(f"--size {args.size}: {error}") from None
+    if (
+        not square.output_height
+        or square.output_height % Arc.PATCH_SIZE
+        or square.output_width % Arc.PATCH_SIZE
+    ):
+        raise ValueError(
+            f"--size {args.size} crops a square frame to {square.output_width} x "
+            f"{square.output_height}, not a whole number of {Arc.PATCH_SIZE}-pixel "
+            "patches on both axes"
+        )
+    if not math.isfinite(args.kubric_max_depth) or args.kubric_max_depth <= 0:
+        raise ValueError("--kubric_max_depth must be finite and positive")
     # The rate the re-seeded table trains under. A zero or non-finite rate leaves
     # it at its init or destroys it, and either way reproduces the structurally
     # zero readout the init exists to prevent -- by a different route, and with
@@ -4083,6 +4211,31 @@ def _validate_args(args: argparse.Namespace) -> None:
             "--val_scenes_file needs --val_data_root: the held-out scenes live in "
             "their own directory, and it cannot be derived from the manifest, "
             "whose rows name the training directory"
+        )
+    # The --val_scenes_file window's cameras and clip length. Duplicate or
+    # negative camera ids were refused by the scene build only at the held-out
+    # preflight, after the model load, and so was a length past the frames
+    # MVTracker's Kubric loader gives a held-out scene, once the window reached
+    # it (short of that, it recorded a length no scene has); a length below 1
+    # only by select_times, without the flag's name. A benchmark clip set reads
+    # only the cameras' count and bounds the length by its own clips.
+    if args.eval_benchmark_clips is None and (
+        min(args.val_cameras) < 0 or len(set(args.val_cameras)) != len(args.val_cameras)
+    ):
+        raise ValueError(
+            "--val_cameras must be distinct non-negative camera ids, got "
+            f"{list(args.val_cameras)}"
+        )
+    if args.val_seq_len < 1:
+        raise ValueError(f"--val_seq_len must be at least 1, got {args.val_seq_len}")
+    if (
+        args.val_scenes_file
+        and args.eval_benchmark_clips is None
+        and args.val_seq_len > LOADER_CLIP_FRAMES
+    ):
+        raise ValueError(
+            f"--val_seq_len {args.val_seq_len} exceeds the {LOADER_CLIP_FRAMES} "
+            "frames MVTracker's Kubric loader gives a --val_scenes_file scene"
         )
     # The benchmark is the other held-out source, so it is checked before
     # anything asks whether a held-out set exists. What its flags alone decide
@@ -4657,6 +4810,7 @@ def run_training(
     base_learning_rates = capture_base_learning_rates(optimizer)
     start_step = 0
     resumed_from = None
+    resume_warnings = []
     # One process per GPU or one process: which rank this is, and whether it owns
     # the run's files and lines. At one rank nothing below touches
     # torch.distributed, so the single-process run is the one it always was.
@@ -4680,8 +4834,9 @@ def run_training(
 
         payload = read_trainer_state(args.resume)
         # Before any state is restored: a refused resume must leave the model,
-        # optimizer and RNG streams exactly as built.
-        check_resume_settings(payload.get("settings") or {}, args)
+        # optimizer and RNG streams exactly as built. Its warnings are printed
+        # just before the first step, once nothing before it can refuse.
+        resume_warnings = check_resume_settings(payload.get("settings") or {}, args)
         # After the settings check, so a changed --grad_accum gets that check's
         # own refusal first. Inert at 1, where every step is a boundary -- which
         # is what lets pre-flag and in-flight checkpoints resume untouched.
@@ -4830,6 +4985,14 @@ def run_training(
         [plan.seq_name for plan in val_plans],
         unsupervisable=[entry["scene"] for entry in unsupervisable],
     )
+    # The resume's warnings, on rank 0 only like every other line of the run,
+    # and here, after every check that could still refuse the run before its
+    # first step -- the resume block's own, the replica check, the held-out
+    # preflight, the visual scenes -- so a line saying a value is stored from
+    # this segment on never precedes a refusal.
+    if owner:
+        for line in resume_warnings:
+            print(line, file=sys.stderr)
     run_identity = (
         {
             "checkpoint_dir": args.checkpoint_dir,
@@ -5523,6 +5686,10 @@ def _checkpoint_settings(args) -> dict:
         # The plan summary's name for --exclude_data_root, so the checkpoint
         # and run_summary.json read alike.
         "excluded_data_roots": list(args.exclude_data_root),
+        # A manifest's truncation: how many records main() plans, so where the
+        # stream wraps. None without it, which pool mode, refusing the flag,
+        # always is.
+        "max_records": None if args.max_records is None else int(args.max_records),
         # Which scene source the stream was drawn from. None for a replayed
         # manifest, whose rows fix every draw; for a sampled pool the sampler's
         # identity -- pool path, index content hash, seed, canonical weights
@@ -5549,6 +5716,15 @@ def _checkpoint_settings(args) -> dict:
         # the weights_only round trip.
         "val_seq_len": int(args.val_seq_len),
         "kubric_max_depth": float(args.kubric_max_depth),
+        # The rest of what the loader is built from, refused like the depth cap:
+        # size sets every observation's crop and patch grid, so the label grid
+        # and the held-out window's resolution; dataset_name is what MVTracker
+        # parses its loading options from (depth noise, the depth source);
+        # min_shared_queries decides which loaded scenes train and which are
+        # skipped. Coerced for the weights_only round trip.
+        "size": int(args.size),
+        "dataset_name": args.dataset_name,
+        "min_shared_queries": int(args.min_shared_queries),
         # Where the time-index table started. Coerced like kubric_max_depth so a
         # value round-tripped through torch.load(weights_only=True) compares
         # equal to a freshly parsed one.
@@ -5579,6 +5755,12 @@ def _checkpoint_settings(args) -> dict:
         # mid-run continues the step counter over a different function class.
         "depth_input": bool(args.depth_input),
         "camera_input": bool(args.camera_input),
+        # The frozen weights the patch trains against and every resume overlays
+        # it on, as base_weights_identity hashes them -- not the path, so a moved
+        # copy resumes and a different base is refused. A resume never restores
+        # them, so this is the only thing tying them to the run, as the init
+        # pair is for the time table.
+        "base_weights": args.base_weights,
         # How many refinement passes every step trains, and the discount over
         # their losses. Both refused. refine_iters decides whether the refiner
         # trains at all and how many head passes a step backwards -- a
@@ -5610,6 +5792,11 @@ def _checkpoint_settings(args) -> dict:
         # counter over a different optimisation. Coerced like kubric_max_depth
         # for the weights_only round trip.
         "grad_accum": int(args.grad_accum),
+        # The update's clip, refused like grad_accum: another threshold rescales
+        # every update whose norm exceeds the lower of the two, so a segment
+        # that changed it would continue the step counter over a different
+        # optimisation, with nothing in the history showing it.
+        "grad_clip": float(args.grad_clip),
         # How many ranks each step's draws are shared across. Refused like
         # grad_accum, and for two reasons: each rank trains every world_size-th
         # plan of a world_size-fold draw, so a different count re-shards the
@@ -5720,6 +5907,20 @@ def _write_checkpoint(
 # The init pair is refused rather than warned even though seed_time_index_embedding
 # does not re-seed on a resume: precisely because it does not, this comparison is
 # the only thing left tying the restored table to the run that trained it.
+# base_weights is refused on that ground: a resume never restores the frozen
+# weights the patch trained against, so the hash of the config.json and
+# model.safetensors --checkpoint_dir holds (a Hub id is compared as given)
+# is the only thing tying them to the run.
+#
+# The loader's other inputs are refused on the stream ground with the depth cap:
+# size sets every observation's crop and patch grid, so the label grid and the
+# held-out window's resolution; dataset_name carries MVTracker's loading
+# options (depth noise, the depth source); min_shared_queries decides which
+# loaded scenes train and which are skipped. max_records is a plan key: it
+# decides how many manifest records are planned, so where the stream wraps.
+# grad_clip is refused on grad_accum's ground: another threshold rescales every
+# update whose norm exceeds the lower of the two, a different optimisation under
+# a continued step counter that nothing in the history would show.
 #
 # An absent refused key is NOT automatically fatal any more: see
 # _RESUME_SETTINGS_ABSENT_DEFAULTS and _RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT
@@ -5738,12 +5939,16 @@ _RESUME_SETTINGS_REFUSED = (
     "min_views",
     "max_time_indices",
     "excluded_data_roots",
+    "max_records",
     "scene_sampler",
     "query_anchors",
     "adaptive_query_anchors",
     "val_cameras",
     "val_seq_len",
     "kubric_max_depth",
+    "size",
+    "dataset_name",
+    "min_shared_queries",
     "time_embedding_init",
     "time_embedding_init_scale",
     "confidence_weight",
@@ -5754,12 +5959,14 @@ _RESUME_SETTINGS_REFUSED = (
     "merge_synchronized_slots",
     "depth_input",
     "camera_input",
+    "base_weights",
     "refine_iters",
     "refine_gamma",
     "query_anchor_source",
     "confidence_alpha",
     "precision",
     "grad_accum",
+    "grad_clip",
     "world_size",
 )
 _RESUME_SETTINGS_WARNED = (
@@ -5872,13 +6079,27 @@ _RESUME_SETTINGS_ABSENT_DEFAULTS = {
 # which value such a checkpoint trained under, and refusing it would strand
 # every run written before the key was stored, so it resumes unverified, with a
 # warning that names the value this invocation brings. A checkpoint that does
-# store the key is compared like any other refused key. huber_delta_m is the
-# one: before it was stored, only run_summary.json recorded --huber_delta_m.
-_RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT = ("huber_delta_m",)
+# store the key is compared like any other refused key. These are the seven keys
+# added after live runs began: before them a checkpoint recorded none of these
+# values, and run_summary.json only some of the flags (never min_shared_queries,
+# max_records or a hash of the base weights).
+_RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT = (
+    "huber_delta_m",
+    "max_records",
+    "size",
+    "dataset_name",
+    "min_shared_queries",
+    "base_weights",
+    "grad_clip",
+)
 
 
-def check_resume_settings(stored: dict, args) -> None:
+def check_resume_settings(stored: dict, args) -> list[str]:
     """Compare a checkpoint's stored settings against this invocation's flags.
+
+    Raises on a refused key and otherwise returns the warning lines, for
+    run_training to print on rank 0 just before the first step, once nothing
+    before it can refuse.
 
     A refused-tier key **absent** from ``stored`` is refused unless
     ``_RESUME_SETTINGS_ABSENT_DEFAULTS`` says what its absence meant: an
@@ -5889,9 +6110,10 @@ def check_resume_settings(stored: dict, args) -> None:
     compared like any stored one, so nothing is tolerated; see the mapping's own
     comment for why the two cases are not the same.  The one exception is a key
     in ``_RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT``: absent, it is not compared,
-    and is warned about once every refused key has passed, because refusing it
-    would strand every run from before it was stored.  Warned-tier keys stay
-    tolerant when absent: they only reshape the remaining schedule.
+    and one returned line names every such key with this invocation's value,
+    because refusing them would strand every run from before they were stored.
+    Warned-tier keys stay tolerant when absent: they only reshape the remaining
+    schedule.
     """
 
     current = _checkpoint_settings(args)
@@ -5899,9 +6121,6 @@ def check_resume_settings(stored: dict, args) -> None:
     for key in _RESUME_SETTINGS_REFUSED:
         if key not in stored:
             if key in _RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT:
-                # Warned once every refused key has passed, like the warned
-                # tier: a resume a later key refuses must not first say the
-                # value will be stored from this segment on.
                 unverified.append(key)
                 continue
             if key not in _RESUME_SETTINGS_ABSENT_DEFAULTS:
@@ -5932,22 +6151,23 @@ def check_resume_settings(stored: dict, args) -> None:
                 "and report it as one run; restore the flag, or start a fresh "
                 "run without --resume"
             )
-    for key in unverified:
-        print(
-            f"WARNING --resume checkpoint predates the stored {key!r}, so this "
-            f"invocation's {key}={current[key]!r} cannot be checked against the "
-            "value the run trained under; it is stored from this segment on",
-            file=sys.stderr,
+    lines = []
+    if unverified:
+        values = ", ".join(f"{key}={current[key]!r}" for key in unverified)
+        lines.append(
+            "WARNING --resume checkpoint predates storing these settings, so "
+            "they cannot be checked against what the run trained under; this "
+            f"invocation's values are stored from this segment on: {values}"
         )
     for key in _RESUME_SETTINGS_WARNED:
         if key in stored and stored[key] != current[key]:
-            print(
+            lines.append(
                 f"WARNING --resume checkpoint carries {key}={stored[key]!r} "
                 f"but this invocation has {key}={current[key]!r}; "
                 "unlike the base rates, this flag DOES take effect for the "
-                "remaining steps",
-                file=sys.stderr,
+                "remaining steps"
             )
+    return lines
 
 
 def seed_time_index_embedding(model, args) -> bool:
@@ -6124,6 +6344,19 @@ def _sampler_from_manifest_action(args, parser, plan_kwargs) -> bool:
         f"planned rows of {manifest_path} field for field"
     )
     return True
+
+
+def _check_training_paths(args) -> None:
+    """The paths a training run first reads after the model load, checked before it.
+
+    Not in _validate_args: a --plan_only pass loads no model, so it gains
+    nothing from them and must not depend on them.
+    """
+
+    if args.resume is not None and not Path(args.resume).is_file():
+        raise ValueError(f"--resume {args.resume} is not a file")
+    if args.val_data_root is not None and not Path(args.val_data_root).is_dir():
+        raise ValueError(f"--val_data_root {args.val_data_root} is not a directory")
 
 
 def main() -> None:
@@ -6313,6 +6546,10 @@ def main() -> None:
 
     if not args.checkpoint_dir or not args.output_dir:
         parser.error("--checkpoint_dir and --output_dir are required to train")
+    try:
+        _check_training_paths(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # A benchmark is opened before the seeding and the model load: a clip
     # set's missing directory or malformed or misshapen clip is refused at
@@ -6321,6 +6558,17 @@ def main() -> None:
         benchmark_provider = _open_benchmark(args)
     except ValueError as exc:
         parser.error(str(exc))
+
+    # What a resume compares --checkpoint_dir by: the hash of the bytes the load
+    # below reads (base_weights_identity), set on args like scene_sampler so
+    # _checkpoint_settings stores it. A few seconds for the released 6 GB file,
+    # which the load then reads back from the page cache.
+    try:
+        args.base_weights = base_weights_identity(args.checkpoint_dir)
+    except FileNotFoundError as exc:
+        parser.error(str(exc))
+    if owner:
+        print(f"base_weights={args.base_weights} ({args.checkpoint_dir})")
 
     import random
 
@@ -6528,6 +6776,9 @@ def main() -> None:
         # None for a sampled run; scene_source above says what it was instead.
         "manifest": None if args.manifest is None else str(args.manifest),
         "checkpoint_dir": str(args.checkpoint_dir),
+        # What that directory held, as base_weights_identity hashes it: the path
+        # alone does not say which base weights a run trained against.
+        "base_weights": args.base_weights,
         "dataset_name": args.dataset_name,
         "size": args.size,
         "val_scenes_file": (

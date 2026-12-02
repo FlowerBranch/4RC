@@ -45,7 +45,7 @@ from arc.training.data_parallel import (
 )
 from arc.training.scene_provider import SceneProviderError
 from arc.training.scene_sampler import ScenePoolError, plan_pool, shard_plans
-from arc.training.trainer_state import read_trainer_state
+from arc.training.trainer_state import read_trainer_state, save_atomically
 from test_extra_pool import DEFAULT_WEIGHTS, KUBRIC, PLAN_KWARGS, _clip, _cli, _extra
 from test_scene_sampler import write_pool
 from test_trainer_loop import _FakeArc, _loop_args, _plans, _validator_args
@@ -493,7 +493,17 @@ def _scenario_resumed_apart(rank, directory, checkpoints):
     return {"error": None}
 
 
+def _scenario_resume_warnings(rank, directory, checkpoint):
+    _, _, _, _, stderr = _train(
+        rank,
+        directory,
+        args=_loop_args(directory, num_steps=8, world_size=WORLD, resume=checkpoint),
+    )
+    return {"stderr": stderr}
+
+
 _SCENARIOS = {
+    "resume_warnings": _scenario_resume_warnings,
     "average": _scenario_average,
     "average_accumulated": _scenario_average_accumulated,
     "wait": _scenario_wait,
@@ -1265,3 +1275,25 @@ def test_ranks_that_resumed_different_states_are_refused_before_the_first_step(t
     assert error is not None and ranks[1]["error"] == error
     assert "the replicas differ before the first step" in error
     assert "rank 1: 1 of 5 trainable tensors differ; start_step=4 against 2" in error
+
+
+def test_rank_zero_alone_prints_the_resume_warnings(tmp_path):
+    """Both kinds of resume warning -- a checkpoint from before huber_delta_m
+    was stored, extended from 4 steps to 8 -- on rank 0's stderr and nowhere on
+    rank 1's, like every other line of the run."""
+
+    model = _fake_arc()
+    path = train_cli._write_checkpoint(
+        model, _adamw(model), _scaler(), [1e-3], step=4,
+        output_dir=tmp_path / "saved",
+        args=_loop_args(tmp_path, num_steps=4, world_size=WORLD),
+    )
+    payload = read_trainer_state(path)
+    del payload["settings"]["huber_delta_m"]
+    save_atomically(payload, path)
+
+    owner, other = _spawn(tmp_path, "resume_warnings", checkpoint=str(path))
+    assert "predates storing these settings" in owner["stderr"]
+    assert "huber_delta_m=0.05" in owner["stderr"]
+    assert "carries num_steps=4 but this invocation has num_steps=8" in owner["stderr"]
+    assert "WARNING" not in other["stderr"]

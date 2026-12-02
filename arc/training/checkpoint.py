@@ -2,11 +2,47 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import torch
+from huggingface_hub import constants as hub_constants
 
 from arc.models.arc import Arc
+
+
+def base_weights_identity(checkpoint_dir) -> str:
+    """What a resume compares ``--checkpoint_dir`` by: the bytes the model load reads.
+
+    A local directory gives ``sha256:<hex>`` over its config file, when present,
+    and its weights file, each framed by its name and size. A fine-tuned base
+    keeps the released file's header -- the same tensors, shapes and offsets --
+    so only the values tell two bases apart, and a path would refuse a moved
+    copy while missing weights re-staged in place. Anything else is a Hub id,
+    which the load resolves itself, compared as given: ``id:<name>``.
+    """
+
+    directory = Path(checkpoint_dir)
+    if not directory.is_dir():
+        return f"id:{checkpoint_dir}"
+    # The Hub mixin's own names for what it reads from a directory: the config
+    # file, when present, and its single safetensors file, the only weights
+    # file it loads from one.
+    weights = directory / hub_constants.SAFETENSORS_SINGLE_FILE
+    if not weights.is_file():
+        raise FileNotFoundError(
+            f"--checkpoint_dir {checkpoint_dir} holds no {weights.name}, the "
+            "file the model load reads from a directory"
+        )
+    digest = hashlib.sha256()
+    for path in (directory / hub_constants.CONFIG_NAME, weights):
+        if not path.is_file():
+            continue
+        digest.update(f"{path.name}\0{path.stat().st_size}\0".encode())
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 24), b""):
+                digest.update(chunk)
+    return f"sha256:{digest.hexdigest()}"
 
 
 def _trainable_parameters(model) -> dict[str, torch.nn.Parameter]:

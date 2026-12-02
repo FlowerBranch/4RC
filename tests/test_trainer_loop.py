@@ -361,6 +361,16 @@ def _loop_args(tmp_path, **overrides):
         # pool labels, guards and history rows. None is a single-source run, the
         # behaviour every existing test assumes.
         extra_pool=None,
+        # What the loader, the plan and the model are built from, stored by
+        # _checkpoint_settings (REFUSED tier, warned when a checkpoint predates
+        # them), so every loop test needs them present: the parser's defaults,
+        # and base_weights None because main() fills it in only from a real
+        # --checkpoint_dir, which no loop test loads.
+        size=512,
+        dataset_name="kubric-multiview-v3",
+        min_shared_queries=64,
+        max_records=None,
+        base_weights=None,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -669,47 +679,146 @@ def test_a_resume_that_changes_the_held_out_cameras_is_refused(tmp_path):
     train_cli.check_resume_settings(stored, _loop_args(tmp_path))
 
 
-def test_a_resume_that_changes_the_huber_knee_is_refused(tmp_path, capsys):
-    """The knee of every loss term and of the reported `loss` itself: a segment
-    that changed it would descend another objective while its curve showed a
-    step that reads as training. A matching knee continues silently."""
+@pytest.mark.parametrize(
+    "key, before, after",
+    [
+        ("huber_delta_m", 0.05, 0.1),
+        ("grad_clip", 1.0, 0.5),
+        ("size", 512, 448),
+        ("dataset_name", "kubric-multiview-v3", "kubric-multiview-v3-noise1cm"),
+        ("min_shared_queries", 64, 32),
+        ("max_records", None, 100),
+        ("base_weights", "sha256:" + "a" * 64, "sha256:" + "b" * 64),
+    ],
+)
+def test_a_resume_that_changes_a_newly_stored_setting_is_refused(tmp_path, key, before, after):
+    """Each changes what trains under a continued step counter: the knee the
+    objective and the reported `loss` itself, the clip every update, size,
+    dataset_name and min_shared_queries what the loader hands the plans,
+    max_records which manifest records are planned, base_weights the frozen
+    weights the patch trains against. The same value continues with nothing to
+    say."""
+
+    stored = train_cli._checkpoint_settings(_loop_args(tmp_path, **{key: before}))
+    assert stored[key] == before
+    with pytest.raises(RuntimeError, match=re.escape(f"carries {key}={before!r}")):
+        train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{key: after}))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{key: before})) == []
+
+
+def test_a_checkpoint_predating_the_newly_stored_settings_resumes_with_one_warning(tmp_path):
+    """Before the checkpoint stored them, each of these flags could take any
+    value, so their absence names none, and refusing would strand every live run
+    at its next requeue. The resume continues at whatever this invocation
+    passes -- non-default values too -- and one returned line names each key the
+    comparison could not check, with its value; a key stored all along is still
+    compared, and a refusal returns no line at all."""
 
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
-    assert stored["huber_delta_m"] == 0.05
-    for changed in (0.1, 0.025):
-        with pytest.raises(RuntimeError, match=re.escape("carries huber_delta_m=0.05")):
-            train_cli.check_resume_settings(
-                stored, _loop_args(tmp_path, huber_delta_m=changed)
-            )
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
-    assert capsys.readouterr().err == ""
+    for key in train_cli._RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT:
+        del stored[key]
+    current = _loop_args(
+        tmp_path, huber_delta_m=0.1, size=448, base_weights="sha256:" + "b" * 64
+    )
 
+    (line,) = train_cli.check_resume_settings(stored, current)
+    assert line.startswith("WARNING --resume checkpoint predates storing these settings")
+    assert line.endswith(
+        "max_records=None, size=448, dataset_name='kubric-multiview-v3', "
+        "min_shared_queries=64, huber_delta_m=0.1, base_weights='sha256:"
+        + "b" * 64
+        + "', grad_clip=1.0"
+    )
 
-def test_a_checkpoint_predating_the_stored_knee_resumes_with_a_warning(tmp_path, capsys):
-    """Before the checkpoint stored it, --huber_delta_m could take any value,
-    so its absence names no knee, and refusing it would strand every live run
-    at its next requeue. It resumes at whatever knee this invocation passes --
-    a non-default one too -- and says the comparison could not run."""
+    # Only the absent ones are named.
+    partial = train_cli._checkpoint_settings(_loop_args(tmp_path))
+    del partial["grad_clip"]
+    (line,) = train_cli.check_resume_settings(partial, _loop_args(tmp_path))
+    assert line.endswith("from this segment on: grad_clip=1.0")
 
-    stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
-    del stored["huber_delta_m"]
-    for knee in (0.05, 0.1):
-        train_cli.check_resume_settings(stored, _loop_args(tmp_path, huber_delta_m=knee))
-        warning = capsys.readouterr().err
-        assert "predates the stored 'huber_delta_m'" in warning
-        assert f"huber_delta_m={knee!r}" in warning
-
-    # A key after it in the refused tier still refuses, and the warning, which
-    # promises a write, is not printed first.
     with pytest.raises(RuntimeError, match="carries precision="):
-        train_cli.check_resume_settings(
-            stored, _loop_args(tmp_path, precision="bf16-mixed")
-        )
-    assert capsys.readouterr().err == ""
+        train_cli.check_resume_settings(stored, _loop_args(tmp_path, precision="bf16-mixed"))
 
-    assert "huber_delta_m" in train_cli._RESUME_SETTINGS_REFUSED
-    assert "huber_delta_m" not in train_cli._RESUME_SETTINGS_ABSENT_DEFAULTS
-    assert train_cli._RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT == ("huber_delta_m",)
+    unverifiable = set(train_cli._RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT)
+    assert unverifiable <= set(train_cli._RESUME_SETTINGS_REFUSED)
+    assert not unverifiable & set(train_cli._RESUME_SETTINGS_ABSENT_DEFAULTS)
+
+
+def _base_directory(path, *, weights=b"weights" * 1000, config='{"freeze": "none"}'):
+    path.mkdir(parents=True)
+    (path / "model.safetensors").write_bytes(weights)
+    if config is not None:
+        (path / "config.json").write_text(config)
+    return path
+
+
+def test_the_base_weights_identity_hashes_what_the_load_reads(tmp_path):
+    """--checkpoint_dir is compared by content: the config and weights files
+    Arc.from_pretrained reads from a directory, not the path. A moved copy
+    keeps its identity and a file the load never reads changes nothing; a
+    changed byte, a changed config or a missing one is another base. A Hub id
+    is compared as given, and a directory without the weights file is refused
+    before the load would be."""
+
+    from arc.training.checkpoint import base_weights_identity
+
+    identity = base_weights_identity(_base_directory(tmp_path / "base"))
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", identity)
+
+    moved = _base_directory(tmp_path / "moved" / "copy")
+    (moved / "notes.txt").write_text("not read by the load")
+    assert base_weights_identity(moved) == identity
+
+    for other in (
+        _base_directory(tmp_path / "byte", weights=b"weights" * 999 + b"weightS"),
+        _base_directory(tmp_path / "config", config='{"freeze": "temporal_tracking"}'),
+        _base_directory(tmp_path / "no_config", config=None),
+    ):
+        assert base_weights_identity(other) != identity
+
+    # The whole file, not its first read: a fine-tuned base differs from the
+    # released one past the header, so two 17 MiB files apart only in their
+    # last byte -- past the 16 MiB read chunk -- are two bases.
+    zeros = b"\0" * (17 << 20)
+    assert base_weights_identity(
+        _base_directory(tmp_path / "large", weights=zeros)
+    ) != base_weights_identity(
+        _base_directory(tmp_path / "large_tail", weights=zeros[:-1] + b"\1")
+    )
+
+    assert base_weights_identity("org/released-4rc") == "id:org/released-4rc"
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(FileNotFoundError, match="holds no model.safetensors"):
+        base_weights_identity(tmp_path / "empty")
+
+
+def test_main_hashes_the_base_weights_before_loading_them():
+    """The hash is what _checkpoint_settings stores and run_summary.json
+    records, and main() is the only place that sets it -- from the same
+    --checkpoint_dir the load reads, before that load. Inspected rather than
+    executed: past the hash, main() seeds the global RNGs and installs signal
+    handlers, which a test process must not keep. Its refusal is executed in
+    test_main_refuses_a_bad_training_path_before_the_model_loads."""
+
+    main_def = next(
+        node
+        for node in ast.walk(ast.parse(Path(train_cli.__file__).read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    (assign,) = [
+        node
+        for node in ast.walk(main_def)
+        if isinstance(node, ast.Assign)
+        and [ast.unparse(target) for target in node.targets] == ["args.base_weights"]
+    ]
+    assert ast.unparse(assign.value) == "base_weights_identity(args.checkpoint_dir)"
+    (load,) = [
+        node
+        for node in ast.walk(main_def)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "Arc.from_pretrained"
+    ]
+    assert ast.unparse(load.args[0]) == "args.checkpoint_dir"
+    assert assign.lineno < load.lineno
 
 
 # ------------------------------------------------- time-index embedding seed ---
@@ -945,6 +1054,20 @@ def test_main_records_the_rates_the_run_trained_under():
     cannot run without a GPU. The two halves it joins are tested executed:
     run_training's result in the resume test, the naming in test_runtime."""
 
+    summary = _main_summary_literal()
+    entries = {
+        key.value: value
+        for key, value in zip(summary.keys, summary.values)
+        if isinstance(key, ast.Constant)
+    }
+    assert ast.unparse(entries["learning_rates"]) == (
+        "learning_rates_in_effect(learning_rates, result['base_learning_rates'])"
+    )
+
+
+def _main_summary_literal() -> ast.Dict:
+    """main()'s run_summary.json dict literal, the file's only writer."""
+
     main_def = next(
         node
         for node in ast.walk(ast.parse(Path(train_cli.__file__).read_text()))
@@ -957,14 +1080,59 @@ def test_main_records_the_rates_the_run_trained_under():
         and any(getattr(target, "id", None) == "summary" for target in node.targets)
         and isinstance(node.value, ast.Dict)
     ]
-    entries = {
-        key.value: value
-        for key, value in zip(summary.keys, summary.values)
-        if isinstance(key, ast.Constant)
-    }
-    assert ast.unparse(entries["learning_rates"]) == (
-        "learning_rates_in_effect(learning_rates, result['base_learning_rates'])"
+    return summary
+
+
+def test_run_summary_json_keeps_its_keys_in_order(tmp_path):
+    """run_summary.json's key list, pinned as metrics.json's is. main() cannot
+    run on CPU, so its literal is read instead: the constant keys in order, each
+    conditional splat with its condition and keys, and the two helper splats,
+    whose own keys must not collide with the literal's -- a colliding key keeps
+    its first position and takes the later value, silently."""
+
+    summary = _main_summary_literal()
+    entries = []
+    for key, value in zip(summary.keys, summary.values):
+        if key is not None:
+            entries.append(key.value)
+        elif isinstance(value, ast.Call):
+            entries.append(f"**{ast.unparse(value.func)}")
+        else:
+            assert isinstance(value, ast.IfExp), ast.unparse(value)
+            assert isinstance(value.orelse, ast.Dict) and not value.orelse.keys
+            entries.append((ast.unparse(value.test), [entry.value for entry in value.body.keys]))
+    assert entries == [
+        "**_plan_summary", "start_step", "completed_steps", "resumed_from", "interrupted_by",
+        "scene_cache", "scene_load_skips",
+        ("'scene_load_skips_by_pool' in result", ["scene_load_skips_by_pool"]),
+        "unsupervisable_steps", "eligibility_totals", "realized_anchor_counts",
+        "confidence_dropped_totals", "velocity_term_totals", "evaluations",
+        "trainable_tensor_count", "trainable_parameter_count", "learning_rates",
+        "kubric_max_depth", "manifest", "checkpoint_dir", "base_weights", "dataset_name",
+        "size", "val_scenes_file", "val_data_root", "eval_every", "huber_delta_m",
+        "grad_clip", "num_steps", "warmup_steps", "seed", "freeze_mode", "precision",
+        "gpu_name", "peak_gpu_memory_bytes",
+        ("args.world_size > 1", ["collective_timeout_minutes", "replicas_identical", "replica_checks"]),
+        "**_gate_verdicts",
+    ]
+
+    gates = train_cli._gate_verdicts(
+        {"interrupted_by": None, "completed_steps": 1, "target_steps": 1}
     )
+    assert list(gates) == ["gates", "gates_evaluated", "gates_passed"]
+    tally = SimpleNamespace(
+        planned=[], skipped=[], skip_counts={}, considered=0, threshold_skip_fraction=0.0
+    )
+    planned = train_cli._plan_summary(tally, _validator_args(tmp_path, manifest="m.jsonl"))
+    literal = {
+        name
+        for entry in entries
+        if not (isinstance(entry, str) and entry.startswith("**"))
+        for name in ([entry] if isinstance(entry, str) else entry[1])
+    }
+    assert not literal & set(planned)
+    assert not literal & set(gates)
+    assert not set(planned) & set(gates)
 
 
 def test_the_trainer_wires_the_geometry_flags_to_freeze_assert_and_loader():
@@ -1218,6 +1386,206 @@ def test_the_validator_rejects_an_unusable_rate_or_clip(tmp_path, flag, bad):
     with pytest.raises(ValueError, match=re.escape(f"--{flag} must be finite and positive")):
         train_cli._validate_args(_validator_args(tmp_path, **{flag: bad}))
     train_cli._validate_args(_validator_args(tmp_path, **{flag: 0.5}))
+
+
+_NAN, _INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        *[({"huber_delta_m": v}, "--huber_delta_m must be finite and positive") for v in (0.0, -0.05, _NAN, _INF)],
+        *[({"min_lr_scale": v}, "--min_lr_scale must be in [0, 1]") for v in (-0.1, 1.5, _NAN)],
+        *[({"num_steps": v}, "--num_steps must be at least 1") for v in (0, -1)],
+        ({"warmup_steps": -1, "grad_accum": 8}, "--warmup_steps must be non-negative"),
+        *[({"max_device_fraction": v}, "--max_device_fraction must be in (0, 1]") for v in (0.0, -0.5, 1.5, _NAN)],
+        *[({"max_scene_skip_fraction": v}, "--max_scene_skip_fraction must be in [0, 1]") for v in (-0.1, 1.5, _NAN)],
+        *[({"max_consecutive_scene_skips": v}, "--max_consecutive_scene_skips must be at least 1") for v in (0, -3)],
+        ({"scene_cache": 0}, "--scene_cache must be at least 1"),
+        ({"min_shared_queries": -1}, "--min_shared_queries must be non-negative"),
+        ({"eval_every": -500}, "--eval_every must be non-negative"),
+        ({"save_every": -1000}, "--save_every must be non-negative"),
+        *[({"seed": v}, "is outside [0, 2**32 - 1]") for v in (-1, 2**32)],
+        ({"size": 0}, "--size 0: size and patch_size must be positive"),
+        ({"size": 518}, "--size 518: The square-image crop is not integral"),
+        ({"size": 100}, "--size 100 crops a square frame to 100 x 100"),
+        ({"size": 1}, "--size 1 crops a square frame to 0 x 0"),
+        *[({"kubric_max_depth": v}, "--kubric_max_depth must be finite and positive") for v in (0.0, -1.0, _NAN, _INF)],
+        *[({"val_cameras": v}, "--val_cameras must be distinct non-negative") for v in ([0, 0, 1, 2], [-1, 0, 1, 2])],
+        ({"val_seq_len": 0}, "--val_seq_len must be at least 1"),
+        ({"max_time_indices": 1537}, "--max_time_indices 1537 is more rows than the 1536"),
+    ],
+)
+def test_the_validator_refuses_by_flag_name_what_used_to_fail_late(
+    tmp_path, overrides, message
+):
+    """Each of these failed late or never. Most failed after the
+    1.5B-parameter load: at the first loss, the first loop iteration, the scene
+    cache, the table's seeding, the held-out preflight or the first failed
+    scene load. A bad --seed failed just before it, as numpy's traceback, and a
+    non-positive --num_steps under --warmup_steps' name unless the warmup was
+    negative. Some never failed: a NaN headroom fraction switches that guard
+    off, a negative cadence acts as its absolute value, a zero-step manifest
+    run passes every gate it reports. Now each is refused at parse time, by its
+    own flag name."""
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        train_cli._validate_args(_validator_args(tmp_path, **overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"max_device_fraction": 1.0},
+        {"num_steps": 1, "warmup_steps": 0},
+        {"max_consecutive_scene_skips": 1},
+        {"max_scene_skip_fraction": 0.0},
+        {"max_scene_skip_fraction": 1.0},
+        {"eval_every": 0},
+        {"save_every": 0},
+        {"warmup_steps": 0},
+        {"min_shared_queries": 0},
+        {"min_lr_scale": 1.0},
+        {"seed": 2**32 - 1},
+        {"size": 56},
+        {"size": 448},
+        {"kubric_max_depth": 1000.0},
+        {"max_time_indices": 1536},
+        {"max_time_indices": 4000, "time_embedding_init": "zeros"},
+    ],
+)
+def test_the_validator_keeps_every_boundary_a_run_uses(tmp_path, overrides):
+    """The values the new checks must not refuse: 4I4's --max_device_fraction 1
+    (the guard off), the documented 0s of the cadences and of the skip fraction,
+    the smallest and largest seeds, sizes whose square crop is whole patches
+    (56 is the clip-set test's), and a table wider than the encoder under the
+    zeros init, which seeds nothing."""
+
+    train_cli._validate_args(_validator_args(tmp_path, **overrides))
+
+
+def test_a_held_out_window_longer_than_the_loaders_clip_is_refused(tmp_path):
+    """MVTracker's Kubric loader gives a held-out scene 24 frames, so a longer
+    --val_seq_len dies at the preflight once the window reaches frame 24, and
+    otherwise records a length no scene has."""
+
+    held_out = {"val_scenes_file": "val.json", "val_data_root": str(tmp_path)}
+    with pytest.raises(ValueError, match=re.escape("--val_seq_len 25 exceeds the 24 frames")):
+        train_cli._validate_args(_validator_args(tmp_path, **held_out, val_seq_len=25))
+    train_cli._validate_args(_validator_args(tmp_path, **held_out, val_seq_len=24))
+    # Without a --val_scenes_file set there is no such clip to bound it.
+    train_cli._validate_args(_validator_args(tmp_path, val_seq_len=25))
+    # A benchmark clip set replaces the Kubric scenes: it bounds the length by
+    # its own clips and reads only the cameras' count, so neither the 24-frame
+    # cap nor the camera-id check applies beside it -- the shape of 4I4's
+    # eval-only benchmark resume, which passes both sets.
+    benchmark = {**held_out, "eval_benchmark_clips": "/clips", "eval_every": 1}
+    train_cli._validate_args(_validator_args(tmp_path, **benchmark, val_seq_len=25))
+    train_cli._validate_args(
+        _validator_args(tmp_path, **benchmark, val_cameras=[0, 0, 1, 2])
+    )
+
+
+def test_a_training_run_refuses_a_missing_resume_or_held_out_root_before_the_load(tmp_path):
+    """Read only after the model load otherwise -- the trainer state at the
+    resume, the held-out root at its preflight -- so main() checks them first.
+    Not at parse time: a --plan_only pass loads no model and reads neither."""
+
+    train_cli._check_training_paths(SimpleNamespace(resume=None, val_data_root=None))
+    (tmp_path / "train_state.pt").write_bytes(b"")
+    (tmp_path / "val").mkdir()
+    # Missing, or the wrong kind: the run directory for its train_state.pt,
+    # a file for the directory the held-out scenes sit under.
+    for resume in (tmp_path / "missing.pt", tmp_path / "val"):
+        with pytest.raises(ValueError, match="is not a file"):
+            train_cli._check_training_paths(
+                SimpleNamespace(resume=str(resume), val_data_root=None)
+            )
+    for root in (tmp_path / "missing", tmp_path / "train_state.pt"):
+        with pytest.raises(ValueError, match="is not a directory"):
+            train_cli._check_training_paths(
+                SimpleNamespace(resume=None, val_data_root=str(root))
+            )
+    train_cli._check_training_paths(
+        SimpleNamespace(
+            resume=str(tmp_path / "train_state.pt"), val_data_root=str(tmp_path / "val")
+        )
+    )
+
+    main_def = next(
+        node
+        for node in ast.walk(ast.parse(Path(train_cli.__file__).read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    (check,) = [
+        node
+        for node in ast.walk(main_def)
+        if isinstance(node, ast.Call) and ast.unparse(node) == "_check_training_paths(args)"
+    ]
+    (plan_only,) = [
+        node
+        for node in ast.walk(main_def)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "args.plan_only"
+    ]
+    (load,) = [
+        node
+        for node in ast.walk(main_def)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "Arc.from_pretrained"
+    ]
+    # After the whole plan-only branch, not inside it ahead of its return.
+    assert plan_only.end_lineno < check.lineno < load.lineno
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("resume", "is not a file"),
+        ("val_data_root", "is not a directory"),
+        ("checkpoint_dir", "holds no model.safetensors"),
+    ],
+)
+def test_main_refuses_a_bad_training_path_before_the_model_loads(
+    tmp_path, monkeypatch, capsys, case, message
+):
+    """Executed, not inspected: main() runs on CPU up to the model load, which
+    is stubbed to fail the test. A missing --resume, a missing --val_data_root
+    and a --checkpoint_dir without the weights file each end at the command line
+    with the parser's exit code, before any load."""
+
+    from test_manifest_plan import _write_manifest
+
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", [_record(step=0)])
+    base = tmp_path / "base"
+    base.mkdir()
+    if case != "checkpoint_dir":
+        (base / "model.safetensors").write_bytes(b"weights")
+    extra = {
+        "resume": ["--resume", str(tmp_path / "missing.pt")],
+        "val_data_root": ["--val_data_root", str(tmp_path / "missing")],
+        "checkpoint_dir": [],
+    }[case]
+    monkeypatch.setattr(
+        train_cli.Arc,
+        "from_pretrained",
+        lambda *args, **kwargs: pytest.fail("the model loaded before the refusal"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--manifest", str(manifest),
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(tmp_path / "out"),
+            *extra,
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        train_cli.main()
+
+    assert exit_info.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -5250,7 +5618,6 @@ def _validator_args(tmp_path, **overrides):
 
     merged = {
         "max_unreplayable_fraction": 0.02,
-        "max_records": None,
         "val_scenes_file": None,
         "val_data_root": None,
         # The decoder group's rate, which main's build_optimizer reads rather
@@ -5879,7 +6246,7 @@ def test_switching_on_local_checkpointing_across_a_resume_warns_and_continues(
     assert [r.step for r in second] == [4, 5]
 
 
-def test_a_checkpoint_predating_local_checkpointing_resumes_silently(tmp_path, capsys):
+def test_a_checkpoint_predating_local_checkpointing_resumes_silently(tmp_path):
     """Absent means absent, not False-by-implication.
 
     The key is in the warned tier, and check_resume_settings compares a warned key
@@ -5892,10 +6259,9 @@ def test_a_checkpoint_predating_local_checkpointing_resumes_silently(tmp_path, c
     del stored["encoder_local_checkpointing"]
 
     for enabled in (False, True):
-        train_cli.check_resume_settings(
+        assert train_cli.check_resume_settings(
             stored, _loop_args(tmp_path, encoder_local_checkpointing=enabled)
-        )
-        assert "encoder_local_checkpointing" not in capsys.readouterr().err
+        ) == []
 
 
 def test_local_checkpointing_is_warned_rather_than_refused(tmp_path):
@@ -6678,6 +7044,73 @@ def test_a_resume_inside_an_accumulation_window_is_refused(tmp_path):
         )
 
 
+def test_a_resume_refused_before_its_first_step_prints_no_warning(
+    tmp_path, monkeypatch, capsys
+):
+    """A warning line says this invocation's values are stored from this
+    segment on, so none may precede a refusal: run_training prints them just
+    before the first step, after every check that could still refuse. From a
+    checkpoint that predates the stored knee, a resume refused inside the
+    resume block (a step inside an accumulation window) and one refused after
+    it (a held-out set no scene of which can be supervised) leave stderr
+    without a warning; on a window boundary the same kind of checkpoint
+    resumes and prints its line."""
+
+    train_cli._STOP_REQUESTED.clear()
+
+    def checkpoint(step, **flags):
+        model = _toy_model()
+        path = train_cli._write_checkpoint(
+            model,
+            torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}]),
+            torch.amp.GradScaler("cuda", enabled=False),
+            [1e-3],
+            step=step,
+            output_dir=tmp_path / f"saved-{step}-{sorted(flags)}",
+            args=_loop_args(tmp_path, **flags),
+        )
+        payload = read_trainer_state(path)
+        del payload["settings"]["huber_delta_m"]
+        save_atomically(payload, path)
+        return str(path)
+
+    def resume(path, *, held_out=None, **flags):
+        model = _toy_model()
+        return train_cli.run_training(
+            model=model,
+            optimizer=torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}]),
+            scaler=torch.amp.GradScaler("cuda", enabled=False),
+            plans=_plans(4),
+            args=_loop_args(tmp_path, resume=path, **flags),
+            scene_provider=lambda plan: SimpleNamespace(name=plan.seq_name),
+            step_fn=_recording_step([]),
+            output_dir=tmp_path / "out",
+            held_out=held_out,
+        )
+
+    inside = {"num_steps": 8, "grad_accum": 2}
+    with pytest.raises(RuntimeError, match="not a window boundary"):
+        resume(checkpoint(3, **inside), **inside)
+    assert "WARNING" not in capsys.readouterr().err
+
+    unsupervisable = {"num_steps": 4, "query_anchors": ["0:2"]}
+    bad = _step_scene(monkeypatch, query_anchors=((0, 2),))
+    with pytest.raises(RuntimeError, match="held-out scenes can be supervised"):
+        resume(
+            checkpoint(2, **unsupervisable),
+            held_out=train_cli.HeldOut(
+                plans=[plan_record(_record(seq_name="0000"), budget=48, stride=2)],
+                scene_provider=lambda _plan: bad,
+                benchmark=None,
+            ),
+            **unsupervisable,
+        )
+    assert "WARNING" not in capsys.readouterr().err
+
+    resume(checkpoint(2, num_steps=4), num_steps=4)
+    assert "predates storing these settings" in capsys.readouterr().err
+
+
 def test_a_resume_on_a_window_boundary_continues(tmp_path):
     """The refusal's positive arm: a boundary checkpoint resumes normally."""
 
@@ -6930,7 +7363,7 @@ def test_a_checkpoint_predating_grad_accum_resumes_at_one(tmp_path):
     del stored["grad_accum"]
 
     # Same stream on both sides: continues without a word.
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path)) == []
 
     with pytest.raises(RuntimeError, match="predates"):
         train_cli.check_resume_settings(stored, _loop_args(tmp_path, grad_accum=4))
@@ -6954,7 +7387,7 @@ def test_a_checkpoint_predating_the_merge_flag_resumes_on_the_per_slot_path(tmp_
     del stored["merge_synchronized_slots"]
 
     # Same stream on both sides: continues without a word.
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path)) == []
 
     with pytest.raises(RuntimeError, match="predates"):
         train_cli.check_resume_settings(
@@ -6985,7 +7418,7 @@ def test_a_checkpoint_predating_a_geometry_input_flag_resumes_with_it_off(
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
     del stored[flag]
 
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path)) == []
 
     with pytest.raises(RuntimeError, match="predates"):
         train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{flag: True}))
@@ -7016,7 +7449,7 @@ def test_a_checkpoint_predating_the_refinement_flags_resumes_at_their_defaults(
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
     del stored[flag]
 
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path)) == []
 
     with pytest.raises(RuntimeError, match="predates"):
         train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{flag: changed}))
@@ -7051,7 +7484,7 @@ def test_a_checkpoint_predating_val_seq_len_resumes_at_the_default(tmp_path):
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
     del stored["val_seq_len"]
 
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path)) == []
 
     with pytest.raises(RuntimeError, match="predates"):
         train_cli.check_resume_settings(stored, _loop_args(tmp_path, val_seq_len=30))

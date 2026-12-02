@@ -1782,6 +1782,51 @@ def test_every_head_pass_drops_the_confidence_graph_before_its_backward(
     assert outcome.confidence is not None
 
 
+class _ReconstructionValueArc(_RefiningFakeArc):
+    """_RefiningFakeArc that records, when each head pass's backward reaches
+    the track, whether the reconstruction's depth -- which only the step's
+    reconstruction dict holds -- is still alive."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.depth_value = None
+        self.value_alive_at_backward = []
+
+    def reconstruct(self, feats, images):
+        output = super().reconstruct(feats, images)
+        self.depth_value = weakref.ref(output["depth"])
+        return output
+
+    def track_for_query(self, feats, images, query_idx, views_per_time=1, merge=False, **kwargs):
+        track, confidence = super().track_for_query(
+            feats, images, query_idx, views_per_time, merge, **kwargs
+        )
+        value, sink = self.depth_value, self.value_alive_at_backward
+        track = _ReportsAtBackward.apply(track, lambda: sink.append(value() is not None))
+        return track, confidence
+
+
+@pytest.mark.parametrize("refine_iters", [1, 2])
+@pytest.mark.parametrize("query_anchors", [((0, 0),), ((0, 0), (1, 0))])
+def test_every_head_pass_runs_after_the_reconstruction_is_dropped(
+    monkeypatch, refine_iters, query_anchors
+):
+    """Outside the geometry preset the reconstruction carries no graph, but
+    its values -- about 5.3 MiB per observation at 378 x 504, most of them the
+    ray branch's -- were held until after backward_through_cut. Nothing reads
+    them past the anchor gather and the refiner's cloud, so they go before the
+    first head pass: gone at every pass's backward, on the no-cut step too."""
+
+    scene = _step_scene(monkeypatch, query_anchors=query_anchors, invisible=((0, 0, 2),))
+    height, width = scene.views[0]["img"].shape[-2:]
+    torch.manual_seed(0)
+    model = _ReconstructionValueArc(scene.num_observations, height, width)
+
+    _refine_step(model, scene, refine_iters=refine_iters, refine_gamma=0.5)
+
+    assert model.value_alive_at_backward == [False] * (len(query_anchors) * refine_iters)
+
+
 def test_train_step_backwards_each_pass_under_its_discount(monkeypatch):
     """--refine_iters 4 --refine_gamma 0.5 -- the count the live arms are
     recommended to run, and a discount whose four weights (1/32, 1/16, 1/8,

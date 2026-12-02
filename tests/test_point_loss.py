@@ -33,6 +33,7 @@ import inspect
 import json
 import math
 import re
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,7 +98,13 @@ from test_trainer_loop import (
     _toy_model,
     _validator_args,
 )
-from test_track_refinement import _RecordingScaler, _spy_on_cut
+from test_track_refinement import (
+    _HoldsMarker,
+    _Marker,
+    _RecordingScaler,
+    _ReportsAtBackward,
+    _spy_on_cut,
+)
 
 _GEOMETRY = "temporal_tracking_global_attention_geometry"
 _GLOBAL = "temporal_tracking_global_attention"
@@ -769,6 +776,93 @@ def test_the_point_backward_runs_before_the_first_head_pass(monkeypatch):
     assert model.head_grad_at_first_pass is not None
     assert torch.equal(model.head_grad_at_first_pass, model.head.weight.grad)
     assert model.depth_graph_freed_at_first_pass is True
+
+
+class _DepthConfidenceGraphArc(_GeometryFakeArc):
+    """_GeometryFakeArc whose reconstruction also returns depth_conf with a
+    graph, as DualDPT's does under the geometry preset.
+
+    The real channel is split off the depth head's last conv, and its own exp
+    node saves one fp32 map per observation. No loss reads the channel, so the
+    point backward, which runs the trunk the channel shares with depth, never
+    runs that node, and the map lives as long as anything holds the channel.
+    Here the channel's node holds a marker instead; an identity on the track
+    records, when each head pass's backward reaches the track, whether the
+    marker was still alive, and one on the depth records the same when the
+    point backward reaches it. The channel is a constant 1, so the Sim(3) fit's
+    confidence percentile keeps every pixel and the alignment is unchanged. The
+    track's identity also records whether pose_enc -- an entry the point
+    backward has run, so only its value, which the dict alone holds -- is
+    still alive: the reconstruction's values go with it, not just the graph.
+    """
+
+    def __init__(self, scene):
+        super().__init__(scene)
+        self.depth_confidence_marker = None
+        self.pose_value = None
+        self.alive_at_point_backward = []
+        self.alive_at_backward = []
+        self.value_alive_at_backward = []
+
+    def _reporter(self, sink):
+        held = self.depth_confidence_marker
+        return lambda: sink.append(held() is not None)
+
+    def reconstruct(self, feats, images):
+        output = super().reconstruct(feats, images)
+        self.pose_value = weakref.ref(output["pose_enc"])
+        (tap,) = feats
+        marker = _Marker()
+        self.depth_confidence_marker = weakref.ref(marker)
+        # On the graph through the depth head and the tap, like the real
+        # channel through the trunk it shares with depth.
+        trunk = self.head.weight.sum() * tap + self.head.bias.sum()
+        output["depth_conf"] = _HoldsMarker.apply(
+            torch.ones_like(output["depth"]) + 0.0 * trunk, marker
+        )
+        output["depth"] = _ReportsAtBackward.apply(
+            output["depth"], self._reporter(self.alive_at_point_backward)
+        )
+        return output
+
+    def track_for_query(self, feats, images, query_idx, views_per_time=1, merge=False, **kwargs):
+        track, confidence = super().track_for_query(
+            feats, images, query_idx, views_per_time=views_per_time, merge=merge, **kwargs
+        )
+        track = _ReportsAtBackward.apply(track, self._reporter(self.alive_at_backward))
+        value, sink = self.pose_value, self.value_alive_at_backward
+        track = _ReportsAtBackward.apply(track, lambda: sink.append(value() is not None))
+        return track, confidence
+
+
+@pytest.mark.parametrize("refine_iters", [1, 2])
+@pytest.mark.parametrize("query_anchors", [((0, 0),), ((0, 0), (1, 0))])
+def test_every_head_pass_runs_after_the_reconstruction_is_released(
+    monkeypatch, refine_iters, query_anchors
+):
+    """Under the geometry preset the point backward runs depth's and the pose
+    encoding's graph but not depth_conf's own node, which no loss reads (one
+    fp32 map per observation, about 35 MiB at 48), so whatever holds the
+    reconstruction past the point backward holds that map, and the
+    reconstruction's values, beside every head pass and the encoder's backward.
+    Alive when the point backward reaches the depth -- which also shows the
+    weakref check can see a live marker -- and both gone by every head pass's
+    backward, one entry per anchor and pass; the cut is taken at every anchor
+    count, as the point term needs."""
+
+    scene = _step_scene(monkeypatch, query_anchors=query_anchors, invisible=((0, 0, 2),))
+    torch.manual_seed(0)
+    model = _DepthConfidenceGraphArc(scene)
+    cuts = _spy_on_cut(monkeypatch)
+
+    outcome = _geometry_step(model, scene, point_weight=0.5, refine_iters=refine_iters)
+
+    passes = len(query_anchors) * refine_iters
+    assert cuts == [True]
+    assert model.alive_at_point_backward == [True]
+    assert model.alive_at_backward == [False] * passes
+    assert model.value_alive_at_backward == [False] * passes
+    assert outcome.loss_breakdown["point"] > 0.0
 
 
 def test_the_cut_sums_both_terms_into_one_encoder_backward_in_float64():
@@ -1541,7 +1635,7 @@ def test_a_checkpoint_predating_the_point_term_resumes_without_it(tmp_path):
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
     del stored["point_weight"]
 
-    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert train_cli.check_resume_settings(stored, _loop_args(tmp_path)) == []
     with pytest.raises(RuntimeError, match="predates 'point_weight'"):
         train_cli.check_resume_settings(
             stored, _loop_args(tmp_path, freeze_mode=_GEOMETRY, point_weight=0.5)
