@@ -973,25 +973,31 @@ def test_all_dumps_every_scored_held_out_scene(tmp_path, monkeypatch):
         assert sorted(path.name for path in directory.iterdir()) == ["good.npz"]
 
 
-@pytest.mark.parametrize(
-    "named, message",
-    ((["nope"], "which are not held-out scenes"), (["bad"], "which no anchor can")),
-    ids=("unknown", "unsupervisable"),
-)
-def test_a_named_scene_that_cannot_be_dumped_is_refused_before_step_zero(
-    tmp_path, monkeypatch, named, message
+def test_a_named_scene_outside_the_held_out_set_is_refused_by_name():
+    """main() calls this before the model load, once the held-out names are
+    read: a dump for a scene the eval never scores would never be written.
+    'all' and an empty request name nothing to check."""
+
+    with pytest.raises(ValueError, match=r"names \['nope'\], which are not held-out"):
+        train_cli._check_visual_scenes_held_out(["good", "nope"], ["good", "bad"])
+    for requested in (["good", "bad"], ["all"], []):
+        train_cli._check_visual_scenes_held_out(requested, ["good", "bad"])
+
+
+def test_a_named_scene_no_anchor_can_supervise_is_refused_before_step_zero(
+    tmp_path, monkeypatch
 ):
     good = _cpu_eval_scene(monkeypatch)
     bad = _step_scene(monkeypatch, query_anchors=((0, 2),))
     reads = []
     monkeypatch.setattr(train_cli, "_fork_commit", lambda repo: reads.append(repo))
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="which no anchor can"):
         _run(
             tmp_path,
             {"good": good, "bad": bad},
             good,
-            eval_visual_scenes=named,
+            eval_visual_scenes=["bad"],
             checkpoint_dir="released/4rc",
         )
     # Refused at the preflight, before the history is opened or any step runs.

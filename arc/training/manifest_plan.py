@@ -34,7 +34,9 @@ odd offset drops from about 81% of queries anchorable to about 16%.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import dataclass, field, fields
 from typing import Any, Iterable, Sequence
 
 # Which bound decided T. Reported per step rather than inferred, because the
@@ -310,6 +312,18 @@ def plan_record(
             cause=SKIP_WINDOW_TOO_SHORT,
             detail=f"seq_len {seq_len} holds no frames",
         )
+    # A row wider than the budget seats no time at all. The budget is the
+    # operator's flag, not damage in the row, so the replay is refused by name
+    # -- as the sampled pool refuses a view count above it -- rather than
+    # skipped, which would quietly train without the manifest's widest steps.
+    # Last before select_times, which raised a bare ValueError here: every row
+    # an earlier check skips or refuses keeps that outcome.
+    if len(views) > budget:
+        raise ManifestPlanError(
+            f"step {step} (scene {seq_name!r}) carries {len(views)} views, more "
+            f"than --observation_budget {budget} can seat at one time each; raise "
+            "the budget to at least the manifest's widest row"
+        )
 
     times, bound = select_times(
         frame_start=frame_start,
@@ -357,3 +371,27 @@ def plan_manifest(records: Iterable[dict[str, Any]], **kwargs) -> PlanTally:
         else:
             tally.skipped.append(outcome)
     return tally
+
+
+def plan_identity(plans: Sequence[StepPlan]) -> dict[str, Any]:
+    """What a resume compares a replayed manifest by: the steps it plans.
+
+    ``{"planned": N, "sha256": <hex>}`` over the N planned steps in order, each
+    as the canonical JSON of every field the planner set -- what
+    ``plans[step % len(plans)]`` hands a step. So the manifest's path, its
+    lines' formatting, rows the planner skips and row fields no plan carries
+    change nothing, while an edited, inserted, removed or reordered planned
+    row, or a planner that plans the same rows differently, changes it. Plain
+    str and int, so it round-trips through ``torch.load(weights_only=True)``
+    and compares with ``==``.
+    """
+
+    digest = hashlib.sha256()
+    for plan in plans:
+        # Field by field rather than dataclasses.asdict, which deep-copies all
+        # ~2048 recorded track ids of every plan: the same JSON, about eight
+        # times faster on the paired run's 200k-row manifest.
+        values = {item.name: getattr(plan, item.name) for item in fields(plan)}
+        line = json.dumps(values, sort_keys=True, separators=(",", ":"))
+        digest.update((line + "\n").encode("utf-8"))
+    return {"planned": len(plans), "sha256": digest.hexdigest()}

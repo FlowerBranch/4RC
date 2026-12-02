@@ -93,6 +93,7 @@ from arc.training.manifest_plan import (
     SKIP_EXCLUDED_DATA_ROOT,
     ManifestPlanError,
     StepPlan,
+    plan_identity,
     plan_manifest,
     select_times,
 )
@@ -2779,7 +2780,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "MVTracker manifest.jsonl to replay, in file order. Exactly one of "
-            "--manifest and --scene_pool is required"
+            "--manifest and --scene_pool is required. A --resume compares the "
+            "steps it plans, not the path: a changed planned step is refused, "
+            "and rows appended since resume with a warning unless the run "
+            "already wrapped past the old end and the new rows plan steps. A "
+            "checkpoint written before the steps were stored resumes with a "
+            "warning"
         ),
     )
     parser.add_argument(
@@ -3017,11 +3023,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     training.add_argument(
         "--checkpoint_dir",
         help=(
-            "Released 4RC weights to start from. A --resume compares them by a "
-            "hash of the config.json and model.safetensors the load reads, not "
-            "by the path (a Hub id is compared as given), and refuses a "
-            "different base; a checkpoint written before the hash was stored "
-            "resumes with a warning instead"
+            "Released 4RC weights to start from: a directory or a Hub id. A "
+            "--resume compares them by a hash of the config.json and "
+            "model.safetensors the load reads, not by the path (a Hub id is "
+            "hashed over the files it resolves to), and refuses a different "
+            "base; a checkpoint written before the hash was stored resumes with "
+            "a warning instead. The patch loaders of inference.py and "
+            "eval/track/launch.py refuse a different base the same way"
         ),
     )
     training.add_argument("--output_dir", help="Checkpoints, logs and run_summary.json")
@@ -3543,11 +3551,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="kubric-multiview-v3",
         help=(
             "Dataset name MVTracker parses its loading options from -- the depth "
-            "source and depth noise among them. It no longer decides which "
-            "cameras a step sees: the provider loads every view and indexes the "
-            "record's own. A --resume that changes it is refused; a checkpoint "
-            "written before it was stored resumes with a warning instead "
-            "(default: %(default)s)"
+            "source and depth noise among them -- parsed by MVTracker's own "
+            "parser before the model load, so a name it refuses is refused there. "
+            "It no longer decides which cameras a step sees: the provider loads "
+            "every view and indexes the record's own. A --resume that changes it "
+            "is refused; a checkpoint written before it was stored resumes with a "
+            "warning instead (default: %(default)s)"
         ),
     )
     training.add_argument(
@@ -3610,7 +3619,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     evaluation.add_argument(
-        "--val_scenes_file", help="JSON list of held-out scene names"
+        "--val_scenes_file",
+        help=(
+            "JSON list of held-out scene names: distinct, non-empty strings. "
+            "Unless --eval_benchmark_clips replaces it, it is read, and each "
+            "name looked up in the pool at --val_data_root, before the model "
+            "load, so a malformed list or a name the pool lacks is refused there"
+        ),
     )
     evaluation.add_argument(
         "--val_data_root",
@@ -3691,7 +3706,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "output and is not stored in the checkpoint, so a resume may switch "
             "it freely. Needs a held-out set (--val_scenes_file or "
             "--eval_benchmark_clips) and a nonzero "
-            "--eval_every"
+            "--eval_every. A name outside the held-out set is refused before "
+            "the model load; one no anchor can supervise, after the held-out "
+            "preflight"
         ),
     )
     evaluation.add_argument(
@@ -4011,6 +4028,9 @@ def _validate_args(args: argparse.Namespace) -> None:
     # the plan-only return, from the --checkpoint_dir it trains from; a plan
     # loads no model and carries None.
     args.base_weights = None
+    # And the replayed records' identity, which main() fills in once the
+    # manifest is read. None IS the answer in pool mode.
+    args.manifest_records = None
     # numpy's global seed takes [0, 2**32 - 1], and main() seeds it only after
     # the plan pass; pool mode refused an out-of-range value above when the
     # sampler seed defaulted to it.
@@ -4198,10 +4218,8 @@ def _validate_args(args: argparse.Namespace) -> None:
             "that preset trains, so under any other it would change nothing"
         )
     # Refused HERE, at parse time, and not where the plans are built: that call
-    # sits after `Arc.from_pretrained(...).to("cuda")`, so raising there would
-    # burn a full model load on a cluster node before reporting a missing flag --
-    # and it would surface as a traceback, since main()'s ValueError handler
-    # wraps only this function.
+    # sits after the --plan_only return, so the plan pass -- the submit-time
+    # gate -- would let a missing flag through to the run itself.
     #
     # Never guessed, either: the manifest's rows name the *training* directory
     # and the held-out set is a different one by construction, so any fallback
@@ -4267,8 +4285,9 @@ def _validate_args(args: argparse.Namespace) -> None:
         )
     # The visual dump rides the held-out eval, so a flag that can never reach
     # one is refused here rather than silently writing nothing. Scene names
-    # are checked against the held-out set itself in run_training's preflight,
-    # the first point that set is known.
+    # are checked against the held-out set itself once main() has read it,
+    # before the model load (_check_visual_scenes_held_out), and against what
+    # the held-out preflight can supervise after it (_resolve_visual_scenes).
     if args.eval_visual_scenes:
         if not _has_held_out(args):
             raise ValueError(
@@ -4692,6 +4711,28 @@ def append_step_history(path: Path, outcome: StepOutcome, *, pool: str | None = 
         handle.write(json.dumps(record) + "\n")
 
 
+def _check_visual_scenes_held_out(requested, held_out) -> None:
+    """Refuse an ``--eval_visual_scenes`` name that is not a held-out scene.
+
+    main() calls it before the model load, once the held-out set's names are
+    read -- the scene list's or the benchmark's -- so a misspelt name costs
+    seconds rather than a load and a held-out preflight; its dump would never
+    be written, while the run would read as having produced it. ``all`` names
+    nothing to check. The parse-time half (``all`` alone, no duplicates) is
+    ``_validate_args``'s; whether a named scene can be supervised is known only
+    after the preflight, so ``_resolve_visual_scenes`` refuses that.
+    """
+
+    if not requested or list(requested) == ["all"]:
+        return
+    unknown = sorted(set(requested) - set(held_out))
+    if unknown:
+        raise ValueError(
+            f"--eval_visual_scenes names {unknown}, which are not held-out scenes; "
+            f"the held-out set is {sorted(held_out)}"
+        )
+
+
 def _resolve_visual_scenes(
     requested, held_out, *, unsupervisable
 ) -> frozenset[str]:
@@ -4699,22 +4740,16 @@ def _resolve_visual_scenes(
 
     ``all`` is every held-out scene the preflight found supervisable: the eval
     skips the others at every boundary, so there is nothing to dump for them.
-    An explicitly named scene is refused instead when it is not in the
-    held-out set, or when it is unsupervisable -- the dump asked for would
-    never be written, while the run would read as having produced it. The
-    parse-time half (``all`` alone, no duplicates) is ``_validate_args``'s.
+    An explicitly named scene is refused instead when it is unsupervisable --
+    the dump asked for would never be written, while the run would read as
+    having produced it. A name outside the held-out set never reaches here:
+    main() refused it before the model load (``_check_visual_scenes_held_out``).
     """
 
     if not requested:
         return frozenset()
     if list(requested) == ["all"]:
         return frozenset(held_out) - frozenset(unsupervisable)
-    unknown = sorted(set(requested) - set(held_out))
-    if unknown:
-        raise ValueError(
-            f"--eval_visual_scenes names {unknown}, which are not held-out scenes; "
-            f"the held-out set is {sorted(held_out)}"
-        )
     unscorable = sorted(set(requested) & set(unsupervisable))
     if unscorable:
         raise ValueError(
@@ -4860,6 +4895,13 @@ def run_training(
                 "average fewer draws than the flags claim. Extend runs whose "
                 "num_steps is divisible by --grad_accum instead"
             )
+        # The manifest's rows, against the step the run stopped at: an append
+        # changes no step trained before the old end. After the settings check,
+        # whose planning flags decide what the rows plan, and still before
+        # anything is restored.
+        resume_warnings += check_resume_manifest(
+            payload.get("settings") or {}, args, step=resume_step, plans=plans
+        )
         # The run's frozen alpha, restored before the first resumed step so it
         # is not re-resolved against a model that has since moved. Not a flag and
         # so not in either resume tier: it is derived state the checkpoint
@@ -4978,8 +5020,10 @@ def run_training(
                 f"held_out_preflight_ok={len(val_plans) - len(unsupervisable)}/{len(val_plans)}"
             )
     # The visual dump's scenes, resolved and checked here, before any step:
-    # this is the first point the held-out set is known. The run identity the
-    # dump records is read once, and only when something will be dumped.
+    # this is the first point the preflight has said which held-out scenes can
+    # be supervised (main() refused a name outside the set before the load).
+    # The run identity the dump records is read once, and only when something
+    # will be dumped.
     visual_scenes = _resolve_visual_scenes(
         args.eval_visual_scenes,
         [plan.seq_name for plan in val_plans],
@@ -5690,6 +5734,14 @@ def _checkpoint_settings(args) -> dict:
         # stream wraps. None without it, which pool mode, refusing the flag,
         # always is.
         "max_records": None if args.max_records is None else int(args.max_records),
+        # What a replayed manifest planned: how many rows it read, and the
+        # count and hash of the steps they planned (plan_identity). Compared
+        # by check_resume_manifest rather than either tier, since an append
+        # changes no step a run trained before its old end: a changed planned
+        # step -- an edited row, another file at the same path, a changed
+        # planner -- is refused, a moved copy and an unwrapped append resume.
+        # None in pool mode, which scene_sampler below identifies instead.
+        "manifest_records": args.manifest_records,
         # Which scene source the stream was drawn from. None for a replayed
         # manifest, whose rows fix every draw; for a sampled pool the sampler's
         # identity -- pool path, index content hash, seed, canonical weights
@@ -5828,9 +5880,10 @@ def _write_checkpoint(
         # requires_grad) with no pass count, or a count with no refiner, cannot
         # be run as trained, and read_temporal_patch_metadata refuses it. The
         # settings dict carries the same number for the resume tier;
-        # _parse_payload reads this copy, and reads the settings only for
-        # merge_synchronized_slots, which adds no parameters and so has no
-        # record outside them.
+        # _parse_payload reads this copy, and reads the settings only for the
+        # two values with no record outside them: merge_synchronized_slots,
+        # which adds no parameters, and base_weights, the base the patch
+        # loaders refuse any other one against.
         "refine_iters": int(args.refine_iters),
         "state_dict": {
             name: parameter.detach().cpu()
@@ -5909,8 +5962,9 @@ def _write_checkpoint(
 # the only thing left tying the restored table to the run that trained it.
 # base_weights is refused on that ground: a resume never restores the frozen
 # weights the patch trained against, so the hash of the config.json and
-# model.safetensors --checkpoint_dir holds (a Hub id is compared as given)
-# is the only thing tying them to the run.
+# model.safetensors --checkpoint_dir holds (or of the files a Hub id resolves
+# to, pytorch_model.bin for a repo without safetensors) is the only thing tying
+# them to the run.
 #
 # The loader's other inputs are refused on the stream ground with the depth cap:
 # size sets every observation's crop and patch grid, so the label grid and the
@@ -5933,6 +5987,14 @@ def _write_checkpoint(
 # not a flag: an 'auto' run's request is None while its checkpoint carries a
 # float, so comparing them would refuse every legitimate resume. run_training
 # restores it directly instead.
+#
+# manifest_records is stored but in neither tier either: equality is the wrong
+# test for it. MVTracker appends to its manifest while its run goes on, and an
+# append changes no step a run trained before reaching the old end -- every
+# replayed step is plans[step % len(plans)] -- so check_resume_manifest, given
+# the step the run stopped at and this invocation's plans, refuses a change to
+# any step the run's manifest planned, and new steps only where a run that
+# already wrapped would train them in place of its repeats.
 _RESUME_SETTINGS_REFUSED = (
     "observation_budget",
     "stride",
@@ -6143,13 +6205,20 @@ def check_resume_settings(stored: dict, args) -> list[str]:
                 )
             continue
         if stored[key] != current[key]:
+            # The base weights are a hash, not a flag: the same --checkpoint_dir
+            # can hold other bytes, so the remedy names the weights.
+            remedy = (
+                "pass a --checkpoint_dir holding the weights the run trained from"
+                if key == "base_weights"
+                else "restore the flag"
+            )
             raise RuntimeError(
                 f"--resume checkpoint carries {key}={stored[key]!r} but this "
                 f"invocation has {key}={current[key]!r}. That would replay a "
                 "different stream -- or the same stream under different "
                 "geometry or numerics -- while the step counter continues, "
-                "and report it as one run; restore the flag, or start a fresh "
-                "run without --resume"
+                f"and report it as one run; {remedy}, or start a fresh run "
+                "without --resume"
             )
     lines = []
     if unverified:
@@ -6168,6 +6237,88 @@ def check_resume_settings(stored: dict, args) -> list[str]:
                 "remaining steps"
             )
     return lines
+
+
+def check_resume_manifest(stored: dict, args, *, step: int, plans) -> list[str]:
+    """Compare the steps a checkpoint's manifest planned against this invocation's.
+
+    Raises when the resumed run would train a step differently from the run it
+    continues, and otherwise returns the warning lines, for run_training to
+    print with check_resume_settings' own. ``step`` is where the checkpoint
+    stopped and ``plans`` are the steps this invocation replays, as
+    ``plans[step % len(plans)]``. The planner plans each row on its own, in
+    file order, so a manifest that only grew -- MVTracker appends while its own
+    run goes on -- plans every earlier step exactly as before:
+
+    - the same planned steps resume silently, whatever the path, the lines'
+      formatting, rows the planner skips or row fields no plan carries (an
+      edit to any field of a planned step counts, read by a step or not);
+    - when this invocation's first steps are the run's, the steps after them
+      resume with a warning while the run has not wrapped (``step`` at most
+      the old planned count), and always when there are none; then every step
+      trained so far and every later one is what one uninterrupted replay of
+      the current manifest trains, so the run can extend into appended rows;
+    - anything else -- a changed planned step from an edited, reordered,
+      inserted or removed row, another file or a changed planner, or new steps
+      under a run that already wrapped, which would replace its repeats -- is
+      refused.
+
+    A checkpoint written before the steps were stored resumes with a warning
+    in manifest mode, as the unverifiable keys do; in pool mode there is
+    nothing to compare, and switching between the two modes is refused here
+    as well as by scene_sampler.
+    """
+
+    current = args.manifest_records
+    if "manifest_records" not in stored:
+        if current is None:
+            return []
+        return [
+            "WARNING --resume checkpoint predates storing the steps its manifest "
+            "planned, so they cannot be checked against the ones the run trained "
+            "on; this invocation's are stored from this segment on: "
+            f"manifest_records={current!r}"
+        ]
+    previous = stored["manifest_records"]
+    if previous == current:
+        return []
+    if previous is None or current is None:
+        raise RuntimeError(
+            f"--resume checkpoint carries manifest_records={previous!r} but this "
+            f"invocation has manifest_records={current!r}: one replays a manifest "
+            "and the other samples a pool, so the stream would change while the "
+            "step counter continues; start a fresh run without --resume"
+        )
+    trained = previous["planned"]
+    if plan_identity(plans[:trained]) != {
+        "planned": trained,
+        "sha256": previous["sha256"],
+    }:
+        raise RuntimeError(
+            f"--resume checkpoint replayed manifest_records={previous!r} but this "
+            f"invocation's --manifest has manifest_records={current!r}, whose "
+            f"first {trained} planned steps differ from the {trained} the run's "
+            "manifest planned: an edited, reordered or removed row, another file "
+            "or a changed planner changes the stream the run was replaying while "
+            "the step counter continues. Point --manifest at the manifest the run "
+            "was replaying, or start a fresh run without --resume"
+        )
+    if step > trained and len(plans) > trained:
+        raise RuntimeError(
+            f"--resume checkpoint stops at step {step}, past the {trained} steps "
+            "its manifest planned, so the run wrapped and trained its first "
+            f"steps again; the {len(plans) - trained} steps planned since would "
+            "replace those repeats (plans[step % len(plans)]) and change steps it "
+            "already trained. Point --manifest at a copy of the first "
+            f"{previous['records']} rows, or start a fresh run without --resume"
+        )
+    return [
+        "WARNING --manifest has changed since the checkpoint was written "
+        f"({previous['records']} -> {current['records']} rows, {trained} -> "
+        f"{len(plans)} planned steps), but its first {trained} planned steps are "
+        "the run's, so every step it trained plans the same and it continues as "
+        "one uninterrupted replay of the current manifest"
+    ]
 
 
 def seed_time_index_embedding(model, args) -> bool:
@@ -6313,7 +6464,10 @@ def _sampler_from_manifest_action(args, parser, plan_kwargs) -> bool:
         records = records[: args.max_records]
     if not records:
         parser.error(f"{manifest_path} holds no records")
-    result = compare_sampler_against_manifest(records, **plan_kwargs)
+    try:
+        result = compare_sampler_against_manifest(records, **plan_kwargs)
+    except ManifestPlanError as exc:
+        parser.error(str(exc))
     limit = 20
     for step, seq_name, differences in result["mismatched"][:limit]:
         shown = " ".join(
@@ -6347,7 +6501,8 @@ def _sampler_from_manifest_action(args, parser, plan_kwargs) -> bool:
 
 
 def _check_training_paths(args) -> None:
-    """The paths a training run first reads after the model load, checked before it.
+    """The paths a training run reads and a plan does not, checked before
+    anything opens them.
 
     Not in _validate_args: a --plan_only pass loads no model, so it gains
     nothing from them and must not depend on them.
@@ -6426,6 +6581,14 @@ def main() -> None:
             tally = plan_manifest(records, **plan_kwargs)
         except ManifestPlanError as exc:
             parser.error(str(exc))
+        # What this run replays, as the checkpoint stores it: the steps the
+        # rows plan, by content rather than the path -- as scene_sampler
+        # stores a pool's index hash -- and how many rows they came from.
+        # check_resume_manifest compares them.
+        args.manifest_records = {
+            "records": len(records),
+            **plan_identity(tally.planned),
+        }
         source_label = str(manifest_path)
     else:
         # The index, never the archives: --plan_only keeps its "no scene data"
@@ -6570,6 +6733,84 @@ def main() -> None:
     if owner:
         print(f"base_weights={args.base_weights} ({args.checkpoint_dir})")
 
+    from arc.training.scene_provider import MVTrackerSceneProvider, SceneProviderError
+
+    # The providers and the held-out set, before the seeding and the model load:
+    # building them draws no randomness and reads no weights, so what they can
+    # refuse -- a --dataset_name MVTracker cannot parse, a malformed
+    # --val_scenes_file or a scene it names that the pool at --val_data_root
+    # lacks, an --eval_visual_scenes name outside the held-out set -- ends at
+    # the command line in seconds instead of after the load.
+    provider = MVTrackerSceneProvider(
+        dataset_name=args.dataset_name,
+        size=args.size,
+        min_shared_queries=args.min_shared_queries,
+        max_depth=args.kubric_max_depth,
+        query_anchor_slots=parse_query_anchor_slots(
+            args.query_anchors, flag="--query_anchors"
+        ),
+        adaptive_query_anchors=args.adaptive_query_anchors,
+        input_depth=args.depth_input,
+        input_camera_vectors=args.camera_input,
+    )
+    # Each plan goes to the provider of the pool it was drawn from. The clips
+    # are built with the Kubric provider's settings, flag for flag -- the
+    # working size, the track-pool guard, the depth cap (Kubric's applied by its
+    # loader, the clips' by the provider), the anchor spec and the geometry
+    # inputs. The --val_scenes_file held-out set below keeps the Kubric
+    # provider; a benchmark clip set has its own, opened by _open_benchmark
+    # above.
+    training_provider = provider
+    if args.extra_pool is not None:
+        from arc.training.scene_provider import (
+            DumpClipSceneProvider,
+            SceneProviderByRoot,
+        )
+
+        training_provider = SceneProviderByRoot(
+            {
+                str(args.scene_pool): provider,
+                str(args.extra_pool): DumpClipSceneProvider(
+                    size=args.size,
+                    min_shared_queries=args.min_shared_queries,
+                    max_depth=args.kubric_max_depth,
+                    query_anchor_slots=parse_query_anchor_slots(
+                        args.query_anchors, flag="--query_anchors"
+                    ),
+                    adaptive_query_anchors=args.adaptive_query_anchors,
+                    input_depth=args.depth_input,
+                    input_camera_vectors=args.camera_input,
+                ),
+            }
+        )
+    try:
+        # MVTracker's own parse of the name, which every dataset the provider
+        # builds starts from; it needs MVTracker importable, as every step does.
+        provider.loader_kwargs()
+        # Built on every rank -- the preflight in run_training refuses a bad
+        # held-out set on every rank alike -- though only rank 0 scores it.
+        held_out = _held_out_set(args, provider, benchmark_provider)
+        held_out_names = (
+            [] if held_out is None else [plan.seq_name for plan in held_out.plans]
+        )
+        if held_out is not None and held_out.benchmark is None:
+            # The list's names against the pool, scanned once here; the
+            # preflight loads every scene from the same cached dataset.
+            provider.require_scenes(args.val_data_root, held_out_names)
+        _check_visual_scenes_held_out(args.eval_visual_scenes, held_out_names)
+    except (ValueError, SceneProviderError) as exc:
+        parser.error(str(exc))
+    if held_out is not None and held_out.plans and owner:
+        # anchors=SEATED/ASKED, so a spec deliberately wider than the held-out
+        # window is readable from the log at step 0 rather than from an eval
+        # directory that does not exist until the first boundary.
+        realized = _val_anchor_spec(args)
+        print(
+            f"held_out_scenes={len(held_out.plans)} "
+            f"anchors={len(realized)}/{len(args.query_anchors)} "
+            f"at --eval_every {args.eval_every}"
+        )
+
     import random
 
     import numpy as np
@@ -6579,8 +6820,6 @@ def main() -> None:
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
-
-    from arc.training.scene_provider import MVTrackerSceneProvider
 
     install_signal_handlers()
 
@@ -6633,62 +6872,6 @@ def main() -> None:
     if owner:
         print(f"learning_rates={learning_rates}")
     scaler = torch.cuda.amp.GradScaler(enabled=args.precision == "16-mixed")
-
-    provider = MVTrackerSceneProvider(
-        dataset_name=args.dataset_name,
-        size=args.size,
-        min_shared_queries=args.min_shared_queries,
-        max_depth=args.kubric_max_depth,
-        query_anchor_slots=parse_query_anchor_slots(
-            args.query_anchors, flag="--query_anchors"
-        ),
-        adaptive_query_anchors=args.adaptive_query_anchors,
-        input_depth=args.depth_input,
-        input_camera_vectors=args.camera_input,
-    )
-    # Each plan goes to the provider of the pool it was drawn from. The clips
-    # are built with the Kubric provider's settings, flag for flag -- the
-    # working size, the track-pool guard, the depth cap (Kubric's applied by its
-    # loader, the clips' by the provider), the anchor spec and the geometry
-    # inputs. The --val_scenes_file held-out set below keeps the Kubric
-    # provider; a benchmark clip set has its own, opened by _open_benchmark
-    # before the model loads.
-    training_provider = provider
-    if args.extra_pool is not None:
-        from arc.training.scene_provider import (
-            DumpClipSceneProvider,
-            SceneProviderByRoot,
-        )
-
-        training_provider = SceneProviderByRoot(
-            {
-                str(args.scene_pool): provider,
-                str(args.extra_pool): DumpClipSceneProvider(
-                    size=args.size,
-                    min_shared_queries=args.min_shared_queries,
-                    max_depth=args.kubric_max_depth,
-                    query_anchor_slots=parse_query_anchor_slots(
-                        args.query_anchors, flag="--query_anchors"
-                    ),
-                    adaptive_query_anchors=args.adaptive_query_anchors,
-                    input_depth=args.depth_input,
-                    input_camera_vectors=args.camera_input,
-                ),
-            }
-        )
-    # Built on every rank -- the preflight in run_training refuses a bad held-out
-    # set on every rank alike -- though only rank 0 scores it.
-    held_out = _held_out_set(args, provider, benchmark_provider)
-    if held_out is not None and held_out.plans and owner:
-        # anchors=SEATED/ASKED, so a spec deliberately wider than the held-out
-        # window is readable from the log at step 0 rather than from an eval
-        # directory that does not exist until the first boundary.
-        realized = _val_anchor_spec(args)
-        print(
-            f"held_out_scenes={len(held_out.plans)} "
-            f"anchors={len(realized)}/{len(args.query_anchors)} "
-            f"at --eval_every {args.eval_every}"
-        )
 
     # This rank's share of the draw. At one rank the plan is the tally itself --
     # a manifest's included, whose length is not num_steps.
@@ -7027,19 +7210,55 @@ def _val_plans(args) -> list[StepPlan]:
 
     if not args.val_scenes_file:
         return []
-    names = json.loads(Path(args.val_scenes_file).read_text())
     cameras = tuple(args.val_cameras)
     window = _val_window(args)
     return [
         _held_out_plan(
             args,
-            str(name),
+            name,
             data_root=args.val_data_root,
             cameras=cameras,
             window=window,
         )
-        for name in names
+        for name in _val_scene_names(args)
     ]
+
+
+def _val_scene_names(args) -> list[str]:
+    """--val_scenes_file's scene names, refused unless they are a usable list.
+
+    A JSON list of distinct non-empty strings, the form a scene's directory or
+    archive name takes: a dict or a string would iterate as its keys or its
+    characters, a number names no Kubric scene ("0731" is not 731), a repeated
+    name would score one scene twice in every mean, and an empty list would
+    run no held-out eval at all, leaving a run that asked for a held-out curve
+    without one. Read before the model load, so a malformed file costs
+    seconds; not read at all when --eval_benchmark_clips replaces the list.
+    Raises ``ValueError``.
+    """
+
+    path = Path(args.val_scenes_file)
+    try:
+        names = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"--val_scenes_file {path} cannot be read as JSON: {exc}"
+        ) from exc
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(name, str) and name for name in names)
+    ):
+        raise ValueError(
+            f"--val_scenes_file {path} must hold a non-empty JSON list of scene "
+            f"names (strings), got {names!r:.200}"
+        )
+    duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
+    if duplicates:
+        raise ValueError(
+            f"--val_scenes_file {path} names {duplicates} more than once"
+        )
+    return names
 
 
 def _open_benchmark(args):

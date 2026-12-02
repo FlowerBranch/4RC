@@ -1110,6 +1110,94 @@ def test_a_mismatched_pool_is_built_once_however_many_steps_retry(stub_loader):
     assert "/pool" in provider._datasets, "a usable loader was thrown away"
 
 
+def test_the_dataset_name_is_parsed_once_and_every_build_starts_from_it(
+    stub_loader, monkeypatch
+):
+    """main() parses the name before the model load and every later build
+    reuses that parse: from_name runs once however many pools are built, and a
+    caller mutating the dict it got back cannot change what the next build
+    starts from."""
+
+    import sys
+
+    from arc.training.scene_provider import MVTrackerSceneProvider
+
+    loader = sys.modules["mvtracker.datasets.kubric_multiview_dataset"]
+    parsed = []
+    parse = loader.KubricMultiViewDataset.from_name
+    monkeypatch.setattr(
+        loader.KubricMultiViewDataset,
+        "from_name",
+        staticmethod(lambda name, **kwargs: parsed.append(name) or parse(name, **kwargs)),
+    )
+    provider = MVTrackerSceneProvider(dataset_name="kubric-multiview-v3-noise1cm")
+
+    provider.loader_kwargs()["poisoned"] = True
+    provider._dataset("/pool/a", None)
+    provider._dataset("/pool/b", None)
+
+    assert parsed == ["kubric-multiview-v3-noise1cm"]
+    assert stub_loader["builds"] == ["/pool/a", "/pool/b"]
+    assert "poisoned" not in stub_loader["kwargs"]
+
+
+@pytest.mark.parametrize(
+    "refusal, said",
+    [
+        (AssertionError("Unparsed part of the dataset name: -nosie1cm"), "-nosie1cm"),
+        (AssertionError(), "its parser refused it"),
+        (
+            ValueError("could not convert string to float: '1.2.3'"),
+            "could not convert string to float: '1.2.3'",
+        ),
+    ],
+    ids=["assert", "bare-assert", "noise-float"],
+)
+def test_a_dataset_name_mvtracker_refuses_is_refused_by_flag(
+    stub_loader, monkeypatch, refusal, said
+):
+    """MVTracker's parser refuses by assert -- a bare one for a -training
+    name -- and a malformed noise value (-noise1.2.3cm) by float's ValueError;
+    either becomes the provider's own error, which main() turns into a
+    command-line refusal before the model load, naming the flag."""
+
+    import sys
+
+    from arc.training.scene_provider import MVTrackerSceneProvider
+
+    def refuse(name, **kwargs):
+        raise refusal
+
+    loader = sys.modules["mvtracker.datasets.kubric_multiview_dataset"]
+    monkeypatch.setattr(loader.KubricMultiViewDataset, "from_name", staticmethod(refuse))
+
+    with pytest.raises(SceneProviderError) as excinfo:
+        MVTrackerSceneProvider(dataset_name="kubric-multiview-v3-nosie1cm").loader_kwargs()
+
+    message = str(excinfo.value)
+    assert message.startswith("--dataset_name 'kubric-multiview-v3-nosie1cm' is not")
+    assert message.endswith(said)
+    assert stub_loader["builds"] == []
+
+
+def test_a_held_out_list_is_checked_against_the_pool_in_one_scan(stub_loader):
+    """Every name the pool lacks is named at once, before the model load; the
+    scan is the one the held-out preflight then loads from."""
+
+    from arc.training.scene_provider import MVTrackerSceneProvider
+
+    provider = MVTrackerSceneProvider()
+
+    provider.require_scenes("/val", ["0000", "0001"])
+    with pytest.raises(
+        SceneProviderError,
+        match=re.escape("scene(s) ['0007', '0009'] are not in the pool at '/val' (2 scenes)"),
+    ):
+        provider.require_scenes("/val", ["0007", "0001", "0009"])
+
+    assert stub_loader["builds"] == ["/val"]
+
+
 # ------------------------------------------------------------ query anchors ---
 
 

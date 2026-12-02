@@ -190,7 +190,10 @@ def build_arg_parser():
             "--merge_synchronized_slots, the merged head, which runs at one "
             "camera here, so --time_indices that repeat a time are refused. A "
             "patch trained with --depth_input or --camera_input is refused: this "
-            "script feeds neither input. Without it the time embedding stays "
+            "script feeds neither input. So is one on a --checkpoint_dir other "
+            "than the base it trained against, compared by a hash of the "
+            "weights; one written before the trainer stored that hash loads "
+            "with a warning. Without it the time embedding stays "
             "zero-initialized and --time_indices has no effect on the output."
         ),
     )

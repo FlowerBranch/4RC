@@ -3,36 +3,70 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
 
 import torch
 from huggingface_hub import constants as hub_constants
+from huggingface_hub import snapshot_download
 
 from arc.models.arc import Arc
 
 
 def base_weights_identity(checkpoint_dir) -> str:
-    """What a resume compares ``--checkpoint_dir`` by: the bytes the model load reads.
+    """What a resume and the patch loader compare ``--checkpoint_dir`` by: the
+    bytes the model load reads.
 
-    A local directory gives ``sha256:<hex>`` over its config file, when present,
-    and its weights file, each framed by its name and size. A fine-tuned base
-    keeps the released file's header -- the same tensors, shapes and offsets --
-    so only the values tell two bases apart, and a path would refuse a moved
-    copy while missing weights re-staged in place. Anything else is a Hub id,
-    which the load resolves itself, compared as given: ``id:<name>``.
+    ``sha256:<hex>`` over the config file, when present, and the weights file,
+    each framed by its name and size. A fine-tuned base keeps the released
+    file's header -- the same tensors, shapes and offsets -- so only the values
+    tell two bases apart, and a path would refuse a moved copy while missing
+    weights re-staged in place. A Hub id is hashed the same way, over the files
+    it resolves to in the local Hub cache (downloaded first if missing, as the
+    load would download them), so a Hub id and a directory staged from it
+    compare equal. Raises ``FileNotFoundError`` when no weights file is found.
     """
 
     directory = Path(checkpoint_dir)
+    # The Hub mixin's own names for what its load reads: the config file, when
+    # present, and from a directory only the single safetensors file.
+    weights_names = [hub_constants.SAFETENSORS_SINGLE_FILE]
     if not directory.is_dir():
-        return f"id:{checkpoint_dir}"
-    # The Hub mixin's own names for what it reads from a directory: the config
-    # file, when present, and its single safetensors file, the only weights
-    # file it loads from one.
-    weights = directory / hub_constants.SAFETENSORS_SINGLE_FILE
-    if not weights.is_file():
+        # A Hub id, resolved as the mixin's load resolves it: one revision's
+        # snapshot, the config only when the repo has one, and the pickled
+        # weights only when the repo has no safetensors file -- the fallback
+        # the mixin applies to a Hub id and never to a directory.
+        weights_names.append(hub_constants.PYTORCH_WEIGHTS_NAME)
+        try:
+            directory = Path(
+                snapshot_download(
+                    str(checkpoint_dir),
+                    allow_patterns=[
+                        hub_constants.CONFIG_NAME,
+                        hub_constants.SAFETENSORS_SINGLE_FILE,
+                    ],
+                )
+            )
+            if not (directory / hub_constants.SAFETENSORS_SINGLE_FILE).is_file():
+                directory = Path(
+                    snapshot_download(
+                        str(checkpoint_dir),
+                        allow_patterns=[hub_constants.PYTORCH_WEIGHTS_NAME],
+                    )
+                )
+        except (OSError, ValueError) as error:
+            raise FileNotFoundError(
+                f"--checkpoint_dir {checkpoint_dir} is not a directory, and the "
+                f"Hub cannot resolve it as a model id: {error}"
+            ) from error
+    weights = next(
+        (directory / name for name in weights_names if (directory / name).is_file()),
+        None,
+    )
+    if weights is None:
         raise FileNotFoundError(
-            f"--checkpoint_dir {checkpoint_dir} holds no {weights.name}, the "
-            "file the model load reads from a directory"
+            f"--checkpoint_dir {checkpoint_dir} holds no "
+            f"{' or '.join(weights_names)}, the weights file the model load reads"
         )
     digest = hashlib.sha256()
     for path in (directory / hub_constants.CONFIG_NAME, weights):
@@ -53,7 +87,7 @@ def _trainable_parameters(model) -> dict[str, torch.nn.Parameter]:
     }
 
 
-def _parse_payload(path: str | Path) -> tuple[str, int, bool, dict]:
+def _parse_payload(path: str | Path) -> tuple[str, int, bool, str | None, dict]:
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if (
         not isinstance(payload, dict)
@@ -133,10 +167,23 @@ def _parse_payload(path: str | Path) -> tuple[str, int, bool, dict]:
             "Patch settings merge_synchronized_slots must be a bool or absent, "
             f"got {merge_synchronized_slots!r}"
         )
+    # The base the run trained against, as base_weights_identity hashed it.
+    # Unlike the flag above its absence has no one reading -- any base was
+    # loadable before the trainer stored it -- so absent stays None, and a
+    # stored None, which no trainer run writes (main sets it before the load),
+    # reads as absent like a stored settings of None. Anything else is a
+    # hand-edited or foreign payload.
+    base_weights = settings.get("base_weights")
+    if base_weights is not None and not isinstance(base_weights, str):
+        raise RuntimeError(
+            "Patch settings base_weights must be a string or absent, got "
+            f"{base_weights!r}"
+        )
     return (
         payload["freeze_mode"],
         refine_iters,
         merge_synchronized_slots,
+        base_weights,
         payload["state_dict"],
     )
 
@@ -166,18 +213,24 @@ def read_temporal_patch_metadata(path: str | Path) -> dict:
     A loader passes ``refine`` into ``set_freeze`` and ``refine_iters`` into
     the forward.
 
-    ``merge_synchronized_slots`` is the one value read from the trainer's
-    stored settings rather than the key set or a top-level field: the merged
-    head adds no parameters, so the weights cannot show it, and the trainer
-    records it nowhere else. It is ``False`` when absent, since a payload
-    without it predates the flag and trained the per-slot head. A loader
-    passes it into the forward beside ``refine_iters``.
+    ``merge_synchronized_slots`` is one of the two values read from the
+    trainer's stored settings rather than the key set or a top-level field: the
+    merged head adds no parameters, so the weights cannot show it, and the
+    trainer records it nowhere else. It is ``False`` when absent, since a
+    payload without it predates the flag and trained the per-slot head. A
+    loader passes it into the forward beside ``refine_iters``.
+
+    ``base_weights`` is the other: the identity of the base the run trained
+    against, as ``base_weights_identity`` hashed it, or ``None`` for a patch
+    written before the trainer stored it. A loader compares it against the
+    base it is about to build.
     """
 
     (
         freeze_mode,
         refine_iters,
         merge_synchronized_slots,
+        base_weights,
         state_dict,
     ) = _parse_payload(path)
     embedding = state_dict.get(Arc.TIME_EMBEDDING_KEY)
@@ -193,6 +246,7 @@ def read_temporal_patch_metadata(path: str | Path) -> dict:
         "refine": Arc.REFINER_KEY in state_dict,
         "refine_iters": refine_iters,
         "merge_synchronized_slots": merge_synchronized_slots,
+        "base_weights": base_weights,
     }
 
 
@@ -205,7 +259,7 @@ def load_temporal_tracking_checkpoint(model, path: str | Path) -> None:
     # already refused a count that disagrees with the stored key set; the
     # exact key match below refuses a refiner that disagrees with the MODEL's
     # freeze, as unexpected or missing tensors.
-    freeze_mode, _, _, state_dict = _parse_payload(path)
+    freeze_mode, _, _, _, state_dict = _parse_payload(path)
     if getattr(model, "freeze", None) != freeze_mode:
         raise ValueError(
             f"This patch was trained under freeze mode '{freeze_mode}'; call "
@@ -255,6 +309,14 @@ def load_temporal_patch_model(checkpoint_dir, path: str | Path, *, device):
     missing injection silently, so a patch trained with --depth_input or
     --camera_input is refused here, before the base model is built.
 
+    The patch holds only the trained tensors, so it runs as trained only on
+    the base it trained against. A patch that records that base's identity is
+    refused on any other ``checkpoint_dir``, compared by
+    ``base_weights_identity`` -- the bytes, so a moved copy or the Hub id it
+    was staged from loads -- before the base model is built. One written
+    before the trainer stored it loads with a warning: nothing can say which
+    base it trained against.
+
     Returns ``(model, forward_kwargs)``, where ``forward_kwargs`` is exactly
     ``{"refine_iters": ..., "merge_synchronized_slots": ...}``.
     """
@@ -272,6 +334,25 @@ def load_temporal_patch_model(checkpoint_dir, path: str | Path, *, device):
             "feeds no depth maps or camera vectors and the encoder skips a "
             "missing injection silently, so the patch cannot run as trained here"
         )
+    # After the header-only refusal above: the hash reads the whole weights
+    # file, a few seconds for the released 6 GB, which the load below then
+    # reads back from the page cache.
+    if metadata["base_weights"] is None:
+        print(
+            f"WARNING {path} predates storing the base weights it trained "
+            f"against, so whether {checkpoint_dir} holds them cannot be checked",
+            file=sys.stderr,
+        )
+    else:
+        loading = base_weights_identity(checkpoint_dir)
+        if loading != metadata["base_weights"]:
+            raise ValueError(
+                f"{path} was trained against base weights "
+                f"{metadata['base_weights']}, but {checkpoint_dir} holds "
+                f"{loading}. The patch carries only the trained tensors, so on "
+                "another base it does not run as trained; pass the base it "
+                "trained against"
+            )
     construction = (
         {}
         if metadata["max_time_indices"] is None

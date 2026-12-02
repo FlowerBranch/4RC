@@ -329,6 +329,101 @@ def test_a_stored_settings_of_none_reads_as_absent(tmp_path):
 
 
 # ------------------------------------------------------------------------------
+# the base the patch trained against
+# ------------------------------------------------------------------------------
+
+
+def _based_patch(tmp_path, base):
+    """A patch the trainer's writer stored ``base``'s identity in, as main()
+    stores the --checkpoint_dir it trained from."""
+
+    from arc.training.checkpoint import base_weights_identity
+
+    trained = _TableTinyArc(max_time_indices=_ROWS)
+    trained.set_freeze("temporal_tracking")
+    _fill_distinct(trained)
+    return trained, _trainer_patch(
+        trained, tmp_path / "patch", base_weights=base_weights_identity(base)
+    )
+
+
+def test_the_helper_runs_a_patch_only_on_the_base_it_trained_against(
+    tmp_path, monkeypatch, capsys
+):
+    """The patch holds only the trained tensors, so on another base it loads
+    cleanly and runs as something it never was. Compared by the bytes, real
+    files hashed end to end: the base itself and a moved copy load, without a
+    warning, and a base one byte apart is refused before it is built."""
+
+    from test_trainer_loop import _base_directory
+
+    base = _base_directory(tmp_path / "base")
+    trained, patch = _based_patch(tmp_path, base)
+    calls = _stub_from_pretrained(monkeypatch, _TableTinyArc)
+
+    for checkpoint_dir in (base, _base_directory(tmp_path / "moved" / "copy")):
+        model, _ = load_temporal_patch_model(str(checkpoint_dir), patch, device=_CPU)
+        for name, value in _trainable(trained).items():
+            assert torch.equal(dict(model.named_parameters())[name], value), name
+    assert [call[0] for call in calls] == [str(base), str(tmp_path / "moved" / "copy")]
+    assert "WARNING" not in capsys.readouterr().err
+
+    other = _base_directory(tmp_path / "other", weights=b"weights" * 999 + b"weightS")
+    monkeypatch.setattr(Arc, "from_pretrained", staticmethod(_never_built))
+    with pytest.raises(ValueError, match="was trained against base weights sha256:") as refused:
+        load_temporal_patch_model(str(other), patch, device=_CPU)
+    assert f"but {other} holds sha256:" in str(refused.value)
+
+
+def test_a_patch_without_its_base_loads_with_a_warning_and_no_hash(
+    tmp_path, monkeypatch, capsys
+):
+    """A patch written before the trainer stored the base -- every archived
+    one -- loads as it always did, with a warning that says the base is
+    unchecked. Nothing is hashed: there is nothing to compare against."""
+
+    trained = _TableTinyArc(max_time_indices=_ROWS)
+    trained.set_freeze("temporal_tracking")
+    patch = _trainer_patch(trained, tmp_path / "patch")
+    monkeypatch.setattr(
+        patch_checkpoint,
+        "base_weights_identity",
+        lambda checkpoint_dir: pytest.fail("hashed a base with nothing to compare"),
+    )
+    _stub_from_pretrained(monkeypatch, _TableTinyArc)
+
+    assert read_temporal_patch_metadata(patch)["base_weights"] is None
+    load_temporal_patch_model("hub/4rc", patch, device=_CPU)
+
+    assert (
+        f"WARNING {patch} predates storing the base weights it trained against, "
+        "so whether hub/4rc holds them cannot be checked"
+    ) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "stored", [1, b"sha256:00", ["sha256:00"]], ids=["int", "bytes", "list"]
+)
+def test_a_malformed_base_weights_setting_is_refused_by_both_readers(tmp_path, stored):
+    """The trainer stores base_weights_identity's string or, from a test's
+    args, None; anything else is a hand-edited or foreign payload. A stored
+    None reads as absent, like a stored settings of None."""
+
+    patch = _settings_patch(tmp_path, {"base_weights": stored})
+
+    with pytest.raises(RuntimeError, match="base_weights must be a string or absent"):
+        read_temporal_patch_metadata(patch)
+    with pytest.raises(RuntimeError, match="base_weights must be a string or absent"):
+        load_temporal_tracking_checkpoint(_TinyHubArc(freeze="temporal_tracking"), patch)
+    assert (
+        read_temporal_patch_metadata(_settings_patch(tmp_path, {"base_weights": None}))[
+            "base_weights"
+        ]
+        is None
+    )
+
+
+# ------------------------------------------------------------------------------
 # inference.py
 # ------------------------------------------------------------------------------
 
@@ -470,7 +565,7 @@ def test_inference_refuses_a_geometry_patch(inference_main, monkeypatch, tmp_pat
 
 @pytest.fixture(autouse=True)
 def _restore_rng():
-    """launch.main() seeds python, numpy and torch (launch.py:37-39); hand
+    """launch.main() seeds python, numpy and torch (launch.py:57-59); hand
     the suite its generators back."""
 
     state = capture_rng_state()

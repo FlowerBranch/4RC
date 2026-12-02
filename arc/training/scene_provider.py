@@ -284,6 +284,67 @@ class MVTrackerSceneProvider:
         self.adaptive_query_anchors = bool(adaptive_query_anchors)
         # Keyed on data_root alone, which is now fully determining.
         self._datasets: dict[str, object] = {}
+        # from_name's parse of dataset_name, made once; see loader_kwargs.
+        self._loader_kwargs: dict | None = None
+
+    @staticmethod
+    def _loader_class():
+        try:
+            from mvtracker.datasets.kubric_multiview_dataset import KubricMultiViewDataset
+        except ImportError as error:  # pragma: no cover - environment-dependent
+            raise SceneProviderError(
+                "the replay needs MVTracker's loader importable, so that both runs "
+                "assemble samples with the same code. Run in RC_ENV with the "
+                f"mvtracker checkout on PYTHONPATH ({error})"
+            ) from error
+        return KubricMultiViewDataset
+
+    def loader_kwargs(self) -> dict:
+        """MVTracker's loading options for ``dataset_name``, as its own parser
+        reads the name; every dataset this provider builds starts from them.
+
+        Parsed once and cached, so main() calls it before the model load and an
+        unparseable name -- a typo, or a ``-training`` name, which needs a
+        training config this provider never has -- is refused there rather than
+        at the first scene. Raises ``SceneProviderError`` when MVTracker is not
+        importable or its parser refuses the name: by ``assert`` (a bare one
+        for a ``-training`` name, hence the fallback text), or by ``float``'s
+        ``ValueError`` for a malformed noise value such as ``-noise1.2.3cm``.
+        """
+
+        if self._loader_kwargs is None:
+            # ``from_name`` parses a dataset *name* into configuration kwargs,
+            # which is what it is used for here. Its ``dataset_root``/``subset``
+            # arguments are deliberately given throwaway values: it would join
+            # them into a ``data_root``, and _dataset overrides that path.
+            try:
+                self._loader_kwargs = self._loader_class().from_name(
+                    self.dataset_name,
+                    dataset_root="",
+                    just_return_kwargs=True,
+                )
+            except (AssertionError, ValueError) as error:
+                raise SceneProviderError(
+                    f"--dataset_name {self.dataset_name!r} is not a name MVTracker's "
+                    f"Kubric loader can parse: {str(error) or 'its parser refused it'}"
+                ) from error
+        return dict(self._loader_kwargs)
+
+    def require_scenes(self, data_root: str, names) -> None:
+        """Refuse, all at once, the ``names`` the pool at ``data_root`` does not hold.
+
+        __call__ checks one plan's scene when it loads it; this checks a whole
+        held-out list before the model load. The dataset it builds is cached, so
+        the held-out preflight loads from it without a second scan.
+        """
+
+        held = set(getattr(self._dataset(data_root, None), "seq_names", []))
+        missing = [name for name in names if name not in held]
+        if missing:
+            raise SceneProviderError(
+                f"scene(s) {missing} are not in the pool at {data_root!r} "
+                f"({len(held)} scenes)"
+            )
 
     def _dataset(self, data_root: str, real_len: int | None):
         """The loader for one ``data_root``, built once and reused.
@@ -298,26 +359,9 @@ class MVTrackerSceneProvider:
         if cached is not None:
             self._check_pool_size(cached, data_root, real_len)
             return cached
-        try:
-            from mvtracker.datasets.kubric_multiview_dataset import KubricMultiViewDataset
-        except ImportError as error:  # pragma: no cover - environment-dependent
-            raise SceneProviderError(
-                "the replay needs MVTracker's loader importable, so that both runs "
-                "assemble samples with the same code. Run in RC_ENV with the "
-                f"mvtracker checkout on PYTHONPATH ({error})"
-            ) from error
-
-        # ``from_name`` parses a dataset *name* into configuration kwargs, which is
-        # what it is used for here. Its ``dataset_root``/``subset`` arguments are
-        # deliberately given throwaway values: it would join them into a
-        # ``data_root``, and that path is overridden below.
-        kwargs = KubricMultiViewDataset.from_name(
-            self.dataset_name,
-            dataset_root="",
-            just_return_kwargs=True,
-        )
+        kwargs = self.loader_kwargs()
         kwargs.update(self.dataset_overrides(data_root))
-        dataset = KubricMultiViewDataset(**kwargs)
+        dataset = self._loader_class()(**kwargs)
         # Cached BEFORE the check, deliberately. The object loaded fine; what is
         # wrong is its pairing with this manifest, and that verdict is the same
         # every step. Checking first would discard it, so the trainer's skip

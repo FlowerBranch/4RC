@@ -365,12 +365,15 @@ def _loop_args(tmp_path, **overrides):
         # _checkpoint_settings (REFUSED tier, warned when a checkpoint predates
         # them), so every loop test needs them present: the parser's defaults,
         # and base_weights None because main() fills it in only from a real
-        # --checkpoint_dir, which no loop test loads.
+        # --checkpoint_dir, which no loop test loads. manifest_records is
+        # stored too but compared by check_resume_manifest, in neither tier;
+        # None because main() fills it in only from a manifest it planned.
         size=512,
         dataset_name="kubric-multiview-v3",
         min_shared_queries=64,
         max_records=None,
         base_weights=None,
+        manifest_records=None,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -696,13 +699,20 @@ def test_a_resume_that_changes_a_newly_stored_setting_is_refused(tmp_path, key, 
     objective and the reported `loss` itself, the clip every update, size,
     dataset_name and min_shared_queries what the loader hands the plans,
     max_records which manifest records are planned, base_weights the frozen
-    weights the patch trains against. The same value continues with nothing to
-    say."""
+    weights the patch trains against -- a hash, so its refusal names the
+    weights rather than a flag to restore. The same value continues with
+    nothing to say."""
 
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path, **{key: before}))
     assert stored[key] == before
-    with pytest.raises(RuntimeError, match=re.escape(f"carries {key}={before!r}")):
+    with pytest.raises(RuntimeError, match=re.escape(f"carries {key}={before!r}")) as refused:
         train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{key: after}))
+    remedy = (
+        "pass a --checkpoint_dir holding the weights the run trained from"
+        if key == "base_weights"
+        else "restore the flag"
+    )
+    assert f"one run; {remedy}, or start a fresh run" in str(refused.value)
     assert train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{key: before})) == []
 
 
@@ -744,6 +754,198 @@ def test_a_checkpoint_predating_the_newly_stored_settings_resumes_with_one_warni
     assert not unverifiable & set(train_cli._RESUME_SETTINGS_ABSENT_DEFAULTS)
 
 
+def _manifest_plans(records, **plan_kwargs):
+    from arc.training.manifest_plan import plan_manifest
+
+    return plan_manifest(records, **{"budget": 48, "stride": 2, **plan_kwargs}).planned
+
+
+def _manifest_args(directory, records, plan_kwargs=None, **overrides):
+    """Loop args as main() leaves them for a manifest holding ``records``: the
+    file, and the identity of the steps the planner makes of them."""
+
+    from arc.training.manifest_plan import plan_identity
+    from test_manifest_plan import _write_manifest
+
+    directory.mkdir(parents=True)
+    path = _write_manifest(directory / "manifest.jsonl", records)
+    plans = _manifest_plans(records, **(plan_kwargs or {}))
+    return _loop_args(
+        directory,
+        manifest=str(path),
+        manifest_records={"records": len(records), **plan_identity(plans)},
+        **overrides,
+    )
+
+
+def test_a_resume_checks_the_manifest_steps_against_the_step_it_stopped_at(tmp_path):
+    """Every replayed step is plans[step % len(plans)], and MVTracker appends
+    to its manifest while its run goes on. So the planned steps are compared
+    against the step the checkpoint stopped at: the same steps resume silently
+    -- a moved copy, or a row field no plan carries, edited -- and steps
+    planned after the run's resume with a warning while the run has not
+    wrapped past the old end (or when there are none). A changed planned step
+    -- an edit, a reorder, a removed row, the same rows planned differently --
+    or new steps under a wrapped run are refused."""
+
+    rows = [_record(step=i, seq_name=f"{i:04d}") for i in range(5)]
+    grown = [*rows, _record(step=5, seq_name="0005"), _record(step=6, seq_name="0006")]
+    unplannable = [*rows, _record(step=5, views=[1]), _record(step=6, views=[1])]
+    stored = train_cli._checkpoint_settings(_manifest_args(tmp_path / "trained", rows))
+    assert stored["manifest_records"]["records"] == 5
+    assert stored["manifest_records"]["planned"] == 5
+    variants = iter(range(100))
+
+    def check(records, step, **plan_kwargs):
+        args = _manifest_args(tmp_path / f"variant{next(variants)}", records, plan_kwargs)
+        plans = _manifest_plans(records, **plan_kwargs)
+        return train_cli.check_resume_manifest(stored, args, step=step, plans=plans)
+
+    assert check(rows, step=9) == []
+    assert check([rows[0], {**rows[1], "dataset_seed": 99}, *rows[2:]], step=9) == []
+    (line,) = check(grown, step=5)
+    assert line == (
+        "WARNING --manifest has changed since the checkpoint was written "
+        "(5 -> 7 rows, 5 -> 7 planned steps), but its first 5 planned steps are "
+        "the run's, so every step it trained plans the same and it continues as "
+        "one uninterrupted replay of the current manifest"
+    )
+    with pytest.raises(RuntimeError, match="stops at step 6, past the 5 steps"):
+        check(grown, step=6)
+    (line,) = check(unplannable, step=9)
+    assert "(5 -> 7 rows, 5 -> 5 planned steps)" in line
+
+    edited = [*rows[:2], _record(step=2, seq_name="0002", frame_start=2), *rows[3:]]
+    for records, plan_kwargs in (
+        (edited, {}),
+        ([*edited, *grown[5:]], {}),
+        ([rows[1], rows[0], *rows[2:]], {}),
+        (rows[:4], {}),
+        (rows, {"budget": 8}),
+        (grown, {"budget": 8}),
+    ):
+        with pytest.raises(RuntimeError, match="first 5 planned steps differ from the 5"):
+            check(records, step=1, **plan_kwargs)
+
+
+def test_a_manifest_with_skipped_rows_resumes_by_its_planned_steps(tmp_path):
+    """The paired run's manifests skip about a fifth of their rows, so a
+    stored identity's row and step counts differ, and the check must read the
+    step count where it means steps. Seven rows plan five steps here: an
+    append warns at step 5 and is refused at step 6, naming the stored row
+    count for the copy that resumes, and that copy -- the first seven rows of
+    the grown manifest -- resumes silently."""
+
+    skipped = {"views": [1]}
+    rows = [
+        _record(step=0, seq_name="0000"),
+        _record(step=1, **skipped),
+        _record(step=2, seq_name="0002"),
+        _record(step=3, seq_name="0003"),
+        _record(step=4, **skipped),
+        _record(step=5, seq_name="0005"),
+        _record(step=6, seq_name="0006"),
+    ]
+    grown = [*rows, _record(step=7, seq_name="0007")]
+    stored = train_cli._checkpoint_settings(_manifest_args(tmp_path / "trained", rows))
+    assert {key: stored["manifest_records"][key] for key in ("records", "planned")} == {
+        "records": 7,
+        "planned": 5,
+    }
+
+    def check(records, step, name):
+        args = _manifest_args(tmp_path / name, records)
+        return train_cli.check_resume_manifest(
+            stored, args, step=step, plans=_manifest_plans(records)
+        )
+
+    (line,) = check(grown, step=5, name="unwrapped")
+    assert "(7 -> 8 rows, 5 -> 6 planned steps)" in line
+    with pytest.raises(RuntimeError, match="a copy of the first 7 rows"):
+        check(grown, step=6, name="wrapped")
+    assert check(grown[:7], step=6, name="copy") == []
+
+
+def test_a_resume_across_manifest_and_pool_mode_or_from_before_the_steps_were_stored(
+    tmp_path,
+):
+    """A checkpoint from before the steps were stored resumes with a warning
+    in manifest mode, and silently in pool mode, which has no manifest to
+    check. Switching between the modes is refused."""
+
+    rows = [_record(step=i, seq_name=f"{i:04d}") for i in range(3)]
+    manifest = _manifest_args(tmp_path / "manifest", rows)
+    plans = _manifest_plans(rows)
+    pool = _loop_args(tmp_path)
+
+    predating = train_cli._checkpoint_settings(manifest)
+    del predating["manifest_records"]
+    (line,) = train_cli.check_resume_manifest(predating, manifest, step=1, plans=plans)
+    assert line.startswith("WARNING --resume checkpoint predates storing the steps")
+    assert line.endswith(f"manifest_records={manifest.manifest_records!r}")
+    assert train_cli.check_resume_manifest(predating, pool, step=1, plans=plans) == []
+
+    for stored, current in (
+        (train_cli._checkpoint_settings(pool), manifest),
+        (train_cli._checkpoint_settings(manifest), pool),
+    ):
+        with pytest.raises(RuntimeError, match="one replays a manifest"):
+            train_cli.check_resume_manifest(stored, current, step=1, plans=plans)
+
+
+def test_a_resumed_run_checks_its_manifest_before_restoring_anything(
+    tmp_path, capsys
+):
+    """Through run_training, from a real checkpoint round trip, with the plans
+    run_training replays: an append under an unwrapped run trains on and
+    prints its warning before the first step; an append under a wrapped run is
+    refused before the model, optimizer or RNG streams are touched, and prints
+    nothing."""
+
+    train_cli._STOP_REQUESTED.clear()
+    rows = [_record(step=i, seq_name=f"{i:04d}") for i in range(4)]
+    grown = [*rows, _record(step=4, seq_name="0004")]
+
+    def checkpoint(step):
+        model = _toy_model()
+        return str(
+            train_cli._write_checkpoint(
+                model,
+                torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}]),
+                torch.amp.GradScaler("cuda", enabled=False),
+                [1e-3],
+                step=step,
+                output_dir=tmp_path / f"saved-{step}",
+                args=_manifest_args(tmp_path / f"trained-{step}", rows, num_steps=6),
+            )
+        )
+
+    def resume(model, path, name):
+        train_cli.run_training(
+            model=model,
+            optimizer=torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}]),
+            scaler=torch.amp.GradScaler("cuda", enabled=False),
+            plans=_manifest_plans(grown),
+            args=_manifest_args(tmp_path / name, grown, num_steps=6, resume=path),
+            scene_provider=lambda plan: SimpleNamespace(name=plan.seq_name),
+            step_fn=_recording_step([]),
+            output_dir=tmp_path / f"out-{name}",
+        )
+
+    wrapped = checkpoint(5)
+    model = _toy_model()
+    before = [parameter.detach().clone() for parameter in model.parameters()]
+    rng = torch.get_rng_state()
+    with pytest.raises(RuntimeError, match="stops at step 5, past the 4 steps"):
+        resume(model, wrapped, "wrapped")
+    assert all(torch.equal(a, b) for a, b in zip(before, model.parameters()))
+    assert torch.equal(rng, torch.get_rng_state())
+    assert "WARNING" not in capsys.readouterr().err
+
+    resume(_toy_model(), checkpoint(4), "unwrapped")
+    assert "WARNING --manifest has changed since the checkpoint" in capsys.readouterr().err
+
+
 def _base_directory(path, *, weights=b"weights" * 1000, config='{"freeze": "none"}'):
     path.mkdir(parents=True)
     (path / "model.safetensors").write_bytes(weights)
@@ -752,15 +954,18 @@ def _base_directory(path, *, weights=b"weights" * 1000, config='{"freeze": "none
     return path
 
 
-def test_the_base_weights_identity_hashes_what_the_load_reads(tmp_path):
+def test_the_base_weights_identity_hashes_what_the_load_reads(tmp_path, monkeypatch):
     """--checkpoint_dir is compared by content: the config and weights files
     Arc.from_pretrained reads from a directory, not the path. A moved copy
     keeps its identity and a file the load never reads changes nothing; a
     changed byte, a changed config or a missing one is another base. A Hub id
-    is compared as given, and a directory without the weights file is refused
-    before the load would be."""
+    is hashed over the snapshot it resolves to, so it equals the directory
+    staged from it; one the Hub cannot resolve, and a directory without the
+    weights file, are refused before the load would be."""
 
+    import arc.training.checkpoint as checkpoint_module
     from arc.training.checkpoint import base_weights_identity
+    from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
     identity = base_weights_identity(_base_directory(tmp_path / "base"))
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", identity)
@@ -786,10 +991,95 @@ def test_the_base_weights_identity_hashes_what_the_load_reads(tmp_path):
         _base_directory(tmp_path / "large_tail", weights=zeros[:-1] + b"\1")
     )
 
-    assert base_weights_identity("org/released-4rc") == "id:org/released-4rc"
+    asked = []
+
+    def snapshot(repo_id, *, allow_patterns):
+        asked.append((repo_id, sorted(allow_patterns)))
+        return str(moved)
+
+    monkeypatch.setattr(checkpoint_module, "snapshot_download", snapshot)
+    assert base_weights_identity("org/released-4rc") == identity
+    assert asked == [("org/released-4rc", ["config.json", "model.safetensors"])]
+    for error in (
+        LocalEntryNotFoundError("offline, and the snapshot is not cached"),
+        HFValidationError("Repo id must be in the form 'repo_name'"),
+    ):
+
+        def unresolved(repo_id, *, allow_patterns, error=error):
+            raise error
+
+        monkeypatch.setattr(checkpoint_module, "snapshot_download", unresolved)
+        with pytest.raises(FileNotFoundError, match="the Hub cannot resolve it"):
+            base_weights_identity("org/missing")
     (tmp_path / "empty").mkdir()
     with pytest.raises(FileNotFoundError, match="holds no model.safetensors"):
         base_weights_identity(tmp_path / "empty")
+
+
+def test_a_hub_repo_without_safetensors_is_hashed_over_its_pickled_weights(
+    tmp_path, monkeypatch
+):
+    """The Hub mixin falls back to pytorch_model.bin for a Hub id whose repo
+    ships no model.safetensors -- never for a directory -- so the identity does
+    too: the pickled weights are fetched only when the safetensors file is
+    missing, and a repo with neither is refused like a directory without
+    weights."""
+
+    import hashlib
+
+    import arc.training.checkpoint as checkpoint_module
+    from arc.training.checkpoint import base_weights_identity
+
+    def hub(name, files, *, cached=()):
+        """A Hub repo holding ``files``: each call copies the requested
+        patterns' files into one snapshot directory, as snapshot_download
+        does, and the requested patterns are recorded. ``cached`` files are
+        in the snapshot already, as an earlier full download leaves them."""
+
+        snapshot = tmp_path / name
+        snapshot.mkdir()
+        for cached_name in cached:
+            (snapshot / cached_name).write_bytes(files[cached_name])
+        asked = []
+
+        def download(repo_id, *, allow_patterns):
+            asked.append(sorted(allow_patterns))
+            for pattern in allow_patterns:
+                if pattern in files:
+                    (snapshot / pattern).write_bytes(files[pattern])
+            return str(snapshot)
+
+        monkeypatch.setattr(checkpoint_module, "snapshot_download", download)
+        return asked
+
+    asked = hub("bin_only", {"config.json": b"{}", "pytorch_model.bin": b"pickled"})
+    expected = hashlib.sha256()
+    for name, data in (("config.json", b"{}"), ("pytorch_model.bin", b"pickled")):
+        expected.update(f"{name}\0{len(data)}\0".encode() + data)
+    assert base_weights_identity("org/bin-only") == f"sha256:{expected.hexdigest()}"
+    assert asked == [["config.json", "model.safetensors"], ["pytorch_model.bin"]]
+
+    # A repo with both is the safetensors file's, as the load reads it, even
+    # when an earlier full download left the pickled copy in the snapshot.
+    both = {"model.safetensors": b"weights", "pytorch_model.bin": b"pickled"}
+    asked = hub("both", both, cached=["pytorch_model.bin"])
+    unpickled = base_weights_identity("org/both")
+    assert asked == [["config.json", "model.safetensors"]]
+    assert unpickled == base_weights_identity(
+        _base_directory(tmp_path / "staged", weights=b"weights", config=None)
+    )
+
+    hub("neither", {"config.json": b"{}"})
+    with pytest.raises(
+        FileNotFoundError, match="holds no model.safetensors or pytorch_model.bin"
+    ):
+        base_weights_identity("org/neither")
+
+    directory = tmp_path / "pickled_directory"
+    directory.mkdir()
+    (directory / "pytorch_model.bin").write_bytes(b"pickled")
+    with pytest.raises(FileNotFoundError, match="holds no model.safetensors, the"):
+        base_weights_identity(directory)
 
 
 def test_main_hashes_the_base_weights_before_loading_them():
@@ -1487,9 +1777,10 @@ def test_a_held_out_window_longer_than_the_loaders_clip_is_refused(tmp_path):
 
 
 def test_a_training_run_refuses_a_missing_resume_or_held_out_root_before_the_load(tmp_path):
-    """Read only after the model load otherwise -- the trainer state at the
-    resume, the held-out root at its preflight -- so main() checks them first.
-    Not at parse time: a --plan_only pass loads no model and reads neither."""
+    """The trainer state is first read at the resume, after the model load; the
+    held-out root by the pool scan before it, where a missing directory would
+    end in the scan's own traceback. So main() checks both first. Not at parse
+    time: a --plan_only pass loads no model and reads neither."""
 
     train_cli._check_training_paths(SimpleNamespace(resume=None, val_data_root=None))
     (tmp_path / "train_state.pt").write_bytes(b"")
@@ -1586,6 +1877,175 @@ def test_main_refuses_a_bad_training_path_before_the_model_loads(
 
     assert exit_info.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def _stub_mvtracker(monkeypatch, scenes):
+    """MVTracker's Kubric loader as main() reaches it before the model load: a
+    name parser that refuses by assert, as from_name does, and a pool holding
+    ``scenes``. Returns the data_root of every build, in order."""
+
+    import types
+
+    builds = []
+
+    class _Dataset:
+        def __init__(self, **kwargs):
+            builds.append(kwargs["data_root"])
+            self.seq_names = list(scenes)
+
+        @staticmethod
+        def from_name(name, dataset_root, just_return_kwargs=False):
+            prefix = "kubric-multiview-v3"
+            assert name == prefix, (
+                f"Unparsed part of the dataset name: {name.replace(prefix, '', 1)}"
+            )
+            return {}
+
+    module = types.ModuleType("mvtracker.datasets.kubric_multiview_dataset")
+    module.KubricMultiViewDataset = _Dataset
+    datasets = types.ModuleType("mvtracker.datasets")
+    datasets.kubric_multiview_dataset = module
+    root = types.ModuleType("mvtracker")
+    root.datasets = datasets
+    monkeypatch.setitem(sys.modules, "mvtracker", root)
+    monkeypatch.setitem(sys.modules, "mvtracker.datasets", datasets)
+    monkeypatch.setitem(sys.modules, "mvtracker.datasets.kubric_multiview_dataset", module)
+    return builds
+
+
+class _ModelLoad(Exception):
+    """The stubbed model load: main() passed every check before it."""
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("accepted", None),
+        (
+            "dataset_name",
+            "--dataset_name 'kubric-multiview-v3-nosie1cm' is not a name MVTracker's "
+            "Kubric loader can parse: Unparsed part of the dataset name: -nosie1cm",
+        ),
+        ("not_json", "cannot be read as JSON"),
+        (
+            "not_a_list",
+            "must hold a non-empty JSON list of scene names (strings), got {'0000': 1}",
+        ),
+        ("numbers", "got [0, 1]"),
+        ("empty", "got []"),
+        ("repeated", "names ['0001'] more than once"),
+        ("absent", "scene(s) ['0009'] are not in the pool at"),
+        ("visual", "--eval_visual_scenes names ['0007'], which are not held-out scenes"),
+    ],
+)
+def test_main_refuses_a_bad_loader_or_held_out_flag_before_the_model_loads(
+    tmp_path, monkeypatch, capsys, case, message
+):
+    """Executed, like the path refusals above: --dataset_name is parsed by
+    MVTracker's own parser, --val_scenes_file read and its names looked up in
+    the pool at --val_data_root, and --eval_visual_scenes checked against them,
+    all before the seeding and the load. An accepted configuration gets as far
+    as the load, having scanned the held-out pool once for the preflight to
+    reuse; the RNGs main() seeds on the way are restored."""
+
+    import random
+
+    from test_manifest_plan import _write_manifest
+
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", [_record(step=0)])
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    val_root = tmp_path / "val"
+    val_root.mkdir()
+    val_scenes = tmp_path / "val.json"
+    val_scenes.write_text(
+        {
+            "not_json": '["0000",',
+            "not_a_list": json.dumps({"0000": 1}),
+            "numbers": json.dumps([0, 1]),
+            "empty": json.dumps([]),
+            "repeated": json.dumps(["0001", "0000", "0001"]),
+            "absent": json.dumps(["0000", "0009"]),
+        }.get(case, json.dumps(["0000", "0001"]))
+    )
+    builds = _stub_mvtracker(monkeypatch, scenes=["0000", "0001"])
+
+    def load(*args, **kwargs):
+        raise _ModelLoad
+
+    monkeypatch.setattr(train_cli.Arc, "from_pretrained", load)
+    monkeypatch.setattr(train_cli, "install_signal_handlers", lambda: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--manifest", str(manifest),
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(tmp_path / "out"),
+            "--val_scenes_file", str(val_scenes),
+            "--val_data_root", str(val_root),
+            "--dataset_name",
+            "kubric-multiview-v3-nosie1cm" if case == "dataset_name" else "kubric-multiview-v3",
+            "--eval_visual_scenes", "0007" if case == "visual" else "0001",
+        ],
+    )
+
+    states = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    try:
+        if message is None:
+            with pytest.raises(_ModelLoad):
+                train_cli.main()
+        else:
+            with pytest.raises(SystemExit) as exit_info:
+                train_cli.main()
+            assert exit_info.value.code == 2
+            assert message in capsys.readouterr().err
+    finally:
+        random.setstate(states[0])
+        np.random.set_state(states[1])
+        torch.set_rng_state(states[2])
+
+    scanned = case in ("accepted", "absent", "visual")
+    assert builds == ([str(val_root)] if scanned else [])
+
+
+def test_main_refuses_an_unparseable_dataset_name_without_a_held_out_set(
+    tmp_path, monkeypatch, capsys
+):
+    """No held-out list means no pool lookup to parse the name on the way, so
+    the parse is main()'s own call, and it still ends before the load."""
+
+    from test_manifest_plan import _write_manifest
+
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", [_record(step=0)])
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    _stub_mvtracker(monkeypatch, scenes=["0000"])
+    monkeypatch.setattr(
+        train_cli.Arc,
+        "from_pretrained",
+        lambda *args, **kwargs: pytest.fail("the model loaded before the refusal"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--manifest", str(manifest),
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(tmp_path / "out"),
+            "--dataset_name", "kubric-multiview-v3-nosie1cm",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        train_cli.main()
+
+    assert exit_info.value.code == 2
+    assert "Unparsed part of the dataset name: -nosie1cm" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

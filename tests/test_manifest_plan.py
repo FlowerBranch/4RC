@@ -13,6 +13,7 @@ trainer merely declines. Those are the ones worth reading.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
@@ -29,7 +30,9 @@ from arc.training.manifest_plan import (
     SKIP_EXCLUDED_DATA_ROOT,
     SKIP_TOO_FEW_VIEWS,
     SKIP_UNREPLAYABLE,
+    SKIP_WINDOW_TOO_SHORT,
     ManifestPlanError,
+    plan_identity,
     plan_manifest,
     plan_record,
     require_cameras,
@@ -185,6 +188,39 @@ def test_a_single_view_record_is_skipped_rather_than_clamped():
 
     assert outcome.cause == SKIP_TOO_FEW_VIEWS
     assert "synchronized cross-view pair" in outcome.detail
+
+
+def test_a_row_wider_than_the_budget_refuses_the_replay_by_name():
+    """Six views under a budget of five seat no time at all. That is the budget
+    flag's fault, not damage in the row, so the replay is refused naming the
+    row and the flag -- not skipped, which would train without the manifest's
+    widest steps, and not select_times' bare ValueError, which main() did not
+    catch and which ended --plan_only in a traceback. A row exactly as wide as
+    the budget seats one time."""
+
+    with pytest.raises(
+        ManifestPlanError,
+        match=r"step 9 \(scene '0731'\) carries 6 views, more than "
+        r"--observation_budget 5",
+    ):
+        plan_record(_record(step=9, views=[0, 1, 2, 3, 4, 5]), budget=5, stride=2)
+
+    plan = plan_record(_record(views=[0, 1, 2, 3, 4]), budget=5, stride=2)
+    assert plan.times == (0,)
+
+    # Checked last, just before select_times, so every row an earlier check
+    # skips or refuses keeps that outcome: a wide row whose window holds no
+    # frame is still skipped, and one naming a camera the scene lacks still
+    # gets the camera refusal.
+    empty = plan_record(_record(views=[0, 1, 2, 3, 4, 5], seq_len=0), budget=5, stride=2)
+    assert empty.cause == SKIP_WINDOW_TOO_SHORT
+    with pytest.raises(ManifestPlanError, match=r"does not have camera\(s\) \[9\]"):
+        plan_record(
+            _record(views=[0, 1, 2, 3, 4, 9]),
+            available_cameras={"0731": [0, 1, 2, 3, 4, 5]},
+            budget=5,
+            stride=2,
+        )
 
 
 # -------------------------------------------------------------------- times ---
@@ -481,3 +517,101 @@ def test_an_all_unreplayable_manifest_exits_non_zero(tmp_path, monkeypatch):
         train_cli.main()
 
     assert excinfo.value.code == 1
+
+
+@pytest.mark.parametrize("route", ["--manifest", "--sampler_from_manifest"])
+def test_a_row_wider_than_the_budget_ends_at_the_command_line(
+    tmp_path, monkeypatch, capsys, route
+):
+    """Both routes that plan a manifest's rows at the operator's budget end
+    with the parser's exit code and the row named -- not a traceback."""
+
+    records = [_record(step=0, views=[0, 1]), _record(step=1, views=[0, 1, 2, 3])]
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", records)
+    argv = ["train_temporal_tracking.py", route, str(manifest)]
+    if route == "--manifest":
+        argv.append("--plan_only")
+    monkeypatch.setattr(sys, "argv", [*argv, "--observation_budget", "3"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        train_cli.main()
+
+    assert excinfo.value.code == 2
+    assert "step 1 (scene '0731') carries 4 views" in capsys.readouterr().err
+
+
+# ----------------------------------------------------------------- identity ---
+
+
+def test_the_plan_identity_is_the_steps_a_manifest_plans(tmp_path):
+    """What a resume compares a replayed manifest by: the planned steps, in
+    order, every field. So the path, a re-read, key order, a row the planner
+    skips and a row field no plan carries change nothing, while an edited
+    planned field, a reordered pair, a removed row and an appended planned row
+    each change it."""
+
+    records = [_record(step=i, seq_name=f"{i:04d}") for i in range(3)]
+
+    def identity(rows):
+        return plan_identity(plan_manifest(rows, budget=48, stride=2).planned)
+
+    base = identity(records)
+    expected = hashlib.sha256()
+    for plan in plan_manifest(records, budget=48, stride=2).planned:
+        line = json.dumps(dataclasses.asdict(plan), sort_keys=True, separators=(",", ":"))
+        expected.update((line + "\n").encode("utf-8"))
+    assert base == {"planned": 3, "sha256": expected.hexdigest()}
+
+    _write_manifest(tmp_path / "manifest.jsonl", records)
+    skipped = _record(step=9, views=[1])
+    for same in (
+        read_manifest(tmp_path / "manifest.jsonl"),
+        [dict(reversed(list(row.items()))) for row in records],
+        [*records[:2], skipped, records[2]],
+        [records[0], {**records[1], "dataset_seed": 99}, records[2]],
+    ):
+        assert identity(same) == base
+
+    edited = [records[0], _record(step=1, seq_name="0001", frame_start=2), records[2]]
+    for other in (
+        edited,
+        [records[1], records[0], records[2]],
+        records[:2],
+        [*records, _record(step=3, seq_name="0003")],
+    ):
+        assert identity(other) != base
+    assert identity([*records, _record(step=3, seq_name="0003")])["planned"] == 4
+
+
+def test_main_stores_the_steps_it_plans(tmp_path, monkeypatch):
+    """main() hashes the planned steps of the rows --max_records keeps, so a
+    row past the truncation -- one appended since -- changes nothing a resume
+    compares, and a row the planner skips is not a step. The stored identity
+    also names how many rows were read."""
+
+    records = [_record(step=i, seq_name=f"{i:04d}") for i in range(4)]
+    records[1] = _record(step=1, seq_name="0001", views=[1])
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", records)
+    stored = []
+    summary = train_cli._plan_summary
+    monkeypatch.setattr(
+        train_cli,
+        "_plan_summary",
+        lambda tally, args: stored.append(args.manifest_records) or summary(tally, args),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--manifest", str(manifest),
+            "--max_records", "3",
+            "--plan_only",
+        ],
+    )
+
+    train_cli.main()
+
+    planned = plan_manifest(records[:3], budget=48, stride=2).planned
+    assert len(planned) == 2
+    assert stored == [{"records": 3, **plan_identity(planned)}]

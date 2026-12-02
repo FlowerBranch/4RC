@@ -218,7 +218,7 @@ def check_view_count_weights(
     step drawn at it, so the run would train the remaining counts' mix while the
     recorded identity said otherwise -- ``"1:0.20,..."`` at the default
     ``--min_views 2`` trains the plain base distribution.  A count above the
-    budget cannot seat one time, and ``select_times`` would raise mid-plan
+    budget cannot seat one time, and ``plan_record`` would refuse it mid-plan
     rather than at the flag.
     """
 
@@ -668,7 +668,8 @@ def draw_scenes(
     that seats no listed count -- every clip of the extra pool is drawable, as
     its index build already checked against that command's weights.  A count
     above the observation budget is the planner's concern (``_validate_args``
-    refuses it by flag; a direct caller gets ``select_times``' own error).
+    refuses it by flag; a direct caller gets ``plan_record``'s
+    ``ManifestPlanError``).
     """
 
     weights = {int(count): float(weight) for count, weight in weights.items()}

@@ -1925,7 +1925,8 @@ def test_reinitialize_validates_mode_scale_and_table_shape():
 
 def test_patch_records_freeze_mode_and_embedding_rows(tmp_path):
     trained = _TinyHubArc(freeze="temporal_tracking")
-    patch = _trainer_patch(trained, tmp_path / "patch")
+    base = "sha256:" + "c" * 64
+    patch = _trainer_patch(trained, tmp_path / "patch", base_weights=base)
 
     metadata = read_temporal_patch_metadata(patch)
 
@@ -1933,7 +1934,8 @@ def test_patch_records_freeze_mode_and_embedding_rows(tmp_path):
     # refine_iters would let inference.py run a K=4 patch at one iteration.
     # Both derived: refine from the key set (a K=1 patch carries no refiner
     # tensor, since the saver keys off requires_grad), the count from a
-    # payload scalar whose absence means one iteration.
+    # payload scalar whose absence means one iteration. The base is read
+    # from the stored settings, as main() stored it.
     assert metadata == {
         "freeze_mode": "temporal_tracking",
         "max_time_indices": 4,
@@ -1942,6 +1944,7 @@ def test_patch_records_freeze_mode_and_embedding_rows(tmp_path):
         "refine": False,
         "refine_iters": 1,
         "merge_synchronized_slots": False,
+        "base_weights": base,
     }
 
 

@@ -678,6 +678,11 @@ def test_the_pool_flags_resolve_their_defaults_and_canonical_forms():
     assert args.transform_probability == 1.0
     assert args.view_count_weights == "2:0.1,3:0.1,4:0.25,5:0.1,6:0.25"
     assert args.scene_sampler is None
+    # The derived identities main() fills in later, present from here on so
+    # _checkpoint_settings reads them in every mode: a pool run never reads a
+    # manifest, so None is what its checkpoint stores.
+    assert args.manifest_records is None
+    assert args.base_weights is None
     assert args.num_steps == 20000
 
     args = _parse(
