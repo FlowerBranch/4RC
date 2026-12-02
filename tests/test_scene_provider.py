@@ -987,6 +987,7 @@ def stub_loader(monkeypatch):
             state["kwargs"] = kwargs
             # Two scenes, so any real_len a test asserts on disagrees loudly.
             self.seq_names = ["0000", "0001"]
+            self.seq_view_counts = list(state.get("view_counts", [4, 4]))
 
         @staticmethod
         def from_name(name, dataset_root, just_return_kwargs=False):
@@ -1145,7 +1146,7 @@ def test_the_dataset_name_is_parsed_once_and_every_build_starts_from_it(
     "refusal, said",
     [
         (AssertionError("Unparsed part of the dataset name: -nosie1cm"), "-nosie1cm"),
-        (AssertionError(), "its parser refused it"),
+        (AssertionError(), "its parser refused it without a reason"),
         (
             ValueError("could not convert string to float: '1.2.3'"),
             "could not convert string to float: '1.2.3'",
@@ -1178,6 +1179,69 @@ def test_a_dataset_name_mvtracker_refuses_is_refused_by_flag(
     assert message.startswith("--dataset_name 'kubric-multiview-v3-nosie1cm' is not")
     assert message.endswith(said)
     assert stub_loader["builds"] == []
+
+
+def test_a_training_name_is_refused_with_the_name_a_replay_takes(
+    stub_loader, monkeypatch
+):
+    """The paired run's own dataset name is a -training one, which MVTracker
+    refuses with a bare assert outside its training run. The refusal says so
+    and names the evaluation name to pass instead."""
+
+    import sys
+
+    from arc.training.scene_provider import MVTrackerSceneProvider
+
+    def refuse(name, **kwargs):
+        raise AssertionError()
+
+    loader = sys.modules["mvtracker.datasets.kubric_multiview_dataset"]
+    monkeypatch.setattr(loader.KubricMultiViewDataset, "from_name", staticmethod(refuse))
+
+    for name in ("kubric-multiview-v3-training", "kubric-multiview-v3-overfit-on-training"):
+        with pytest.raises(SceneProviderError) as excinfo:
+            MVTrackerSceneProvider(dataset_name=name).loader_kwargs()
+        assert "needs MVTracker's training config" in str(excinfo.value)
+        assert str(excinfo.value).endswith("pass the evaluation name, 'kubric-multiview-v3'")
+
+
+def test_a_pool_its_index_no_longer_describes_is_refused_before_any_step(
+    stub_loader, tmp_path
+):
+    """A re-pack that dropped a view from a scene keeps the scene count -- the
+    one thing a step checks -- and a later step drawing the lost camera dies
+    where the loop absorbs nothing, at the same step on every resume. The
+    check names the scene, both counts and the rebuild command; a pool its
+    index still describes passes, scanned once for the steps to reuse. The
+    clip pool is checked by name."""
+
+    from arc.training.scene_provider import DumpClipSceneProvider, MVTrackerSceneProvider
+    from arc.training.scene_sampler import PoolIndex, PoolScene
+
+    index = PoolIndex(scenes=(PoolScene("0000", 4), PoolScene("0001", 4)), content_hash="x")
+    provider = MVTrackerSceneProvider()
+    provider.check_pool_index("/pool", index)
+    provider._dataset("/pool", 2)
+    assert stub_loader["builds"] == ["/pool"]
+
+    stub_loader["view_counts"] = [4, 3]
+    with pytest.raises(SceneProviderError) as excinfo:
+        MVTrackerSceneProvider().check_pool_index("/repacked", index)
+    message = str(excinfo.value)
+    assert "0001: index 4 views, pool 3" in message
+    assert "--scene_pool /repacked --build_pool_index" in message
+
+    clips = tmp_path / "clips"
+    for name in ("a__1__0", "b__2__0"):
+        (clips / name).mkdir(parents=True)
+    clip_index = PoolIndex(
+        scenes=(PoolScene("a__1__0", 4), PoolScene("c__3__0", 4)), content_hash="y"
+    )
+    with pytest.raises(SceneProviderError) as excinfo:
+        DumpClipSceneProvider().check_pool_index(str(clips), clip_index)
+    assert "c__3__0: in the index, not in the pool" in str(excinfo.value)
+    assert "b__2__0: in the pool, not in the index" in str(excinfo.value)
+    assert "--extra_pool" in str(excinfo.value)
 
 
 def test_a_held_out_list_is_checked_against_the_pool_in_one_scan(stub_loader):
@@ -1426,3 +1490,17 @@ def test_the_first_surviving_anchor_owns_the_scene_under_adaptive():
     assert scene.query_anchors == ((0, plan.times[0]),)
     primary = scene.observations[scene.query_observation_slot]
     assert primary.camera_id == 0 and primary.original_time == plan.times[0]
+
+
+def test_a_stale_index_refusal_shows_eight_problems_and_counts_the_rest():
+    """A re-pack of a 4,970-scene pool can change hundreds of scenes: the
+    refusal names the first eight and says how many more there are."""
+
+    from arc.training.scene_provider import _stale_index_message
+
+    problems = [f"{index:04d}: in the pool, not in the index" for index in range(11)]
+    message = _stale_index_message("/pool", problems, "kubric")
+
+    assert "0007: in the pool, not in the index" in message
+    assert "0008:" not in message
+    assert "; and 3 more. A re-pack changed it" in message

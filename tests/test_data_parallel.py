@@ -1280,7 +1280,8 @@ def test_ranks_that_resumed_different_states_are_refused_before_the_first_step(t
 def test_rank_zero_alone_prints_the_resume_warnings(tmp_path):
     """Both kinds of resume warning -- a checkpoint from before huber_delta_m
     was stored, extended from 4 steps to 8 -- on rank 0's stderr and nowhere on
-    rank 1's, like every other line of the run."""
+    rank 1's, like the run's other run-level lines (each rank prints only its
+    own skip lines)."""
 
     model = _fake_arc()
     path = train_cli._write_checkpoint(

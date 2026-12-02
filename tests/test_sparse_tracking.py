@@ -887,8 +887,63 @@ def test_fit_scene_sim3_rejects_collinear_predictions(monkeypatch):
     monkeypatch.setattr(sparse_module, "_predicted_pointmaps", lambda raw: line)
     raw = {"depth_conf": torch.ones(1, scene.num_observations, height, width)}
 
-    with pytest.raises(ValueError, match="collinear"):
+    with pytest.raises(sparse_module.DegenerateAlignmentError, match="collinear"):
         fit_scene_sim3(raw, scene, confidence_percentile=0)
+
+
+def test_an_ill_posed_point_set_is_refused_before_and_after_trimming(monkeypatch):
+    """Every data-dependent refusal is the typed one the trainer skips on --
+    too few pairs, collinear sources or targets, no finite confidence -- and
+    the robust trim is re-checked: five pairs on a line plus one off it are a
+    well-posed set, but trimming the outlier leaves a line, about which the
+    rotation is free."""
+
+    well_posed = sparse_module._require_well_posed
+    error = sparse_module.DegenerateAlignmentError
+    assert issubclass(error, ValueError)
+    plane = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0.5]], dtype=float)
+    well_posed(plane, plane * 2.0, "")
+    with pytest.raises(error, match="only 2 valid point pairs"):
+        well_posed(plane[:2], plane[:2], "")
+    line = np.outer(np.arange(5.0), [1.0, 2.0, 3.0])
+    with pytest.raises(error, match="source points are collinear"):
+        well_posed(line, plane[[0, 1, 2, 3, 0]], "")
+    with pytest.raises(error, match="target points are collinear"):
+        well_posed(plane[[0, 1, 2, 3, 0]], line, "")
+
+    scene = _rotated_two_camera_scene(monkeypatch)
+    target, valid = sparse_module._metric_pointmap_at_anchor(
+        scene, scene.query_observation_slot
+    )
+    height, width = target.shape[:2]
+    raw = {"depth_conf": torch.full((1, scene.num_observations, height, width), torch.nan)}
+    monkeypatch.setattr(
+        sparse_module,
+        "_predicted_pointmaps",
+        lambda raw: torch.as_tensor(target, dtype=torch.float32)[None, None].expand(
+            1, scene.num_observations, -1, -1, -1
+        ),
+    )
+    with pytest.raises(error, match="No finite depth confidence"):
+        fit_scene_sim3(raw, scene)
+
+    # Re-checked after every robust trim, on the trimmed set, through a real
+    # fit of the scene's own pointmap: a set trimmed to a line is refused
+    # rather than fitted with a rotation the points leave free.
+    checked = []
+
+    def record(source, destination, stage):
+        checked.append((stage, source.shape[0]))
+        well_posed(source, destination, stage)
+
+    monkeypatch.setattr(sparse_module, "_require_well_posed", record)
+    raw["depth_conf"] = torch.ones(1, scene.num_observations, height, width)
+    fit_scene_sim3(raw, scene, robust_iterations=2)
+    stages = [stage for stage, _ in checked]
+    assert stages == ["", " after robust residual trimming", " after robust residual trimming"]
+    # On the trimmed set, not the full one: each trim keeps the best 80%.
+    sizes = [size for _, size in checked]
+    assert sizes[1] < sizes[0] and sizes[2] < sizes[0]
 
 
 def _project_expected_anchors(scene, camera, rotated_camera, time_index):
@@ -1015,8 +1070,9 @@ def test_query_anchor_gather_follows_the_observation_slot():
     assert anchor_frame == "model"
 
 
-def test_diagnostics_can_be_skipped_without_touching_the_loss(dumped_scene):
-    """The training loop discards the report, and it costs a device sync per figure."""
+def test_the_velocity_report_can_be_skipped_without_touching_the_loss(dumped_scene):
+    """The training loop discards the velocity residual, and it costs a device
+    sync per figure, so the steps skip it; nothing trained may change."""
 
     correspondences, _ = build_anchor_correspondences(dumped_scene)
     raw, query_anchors = _perfect_raw_tracks(dumped_scene, correspondences)
@@ -1036,8 +1092,8 @@ def test_diagnostics_can_be_skipped_without_touching_the_loss(dumped_scene):
         collect_diagnostics=False, **call,
     )
 
-    assert with_report.diagnostics is not None
-    assert without_report.diagnostics is None
+    assert with_report.velocity_stats is not None
+    assert without_report.velocity_stats is None
     # Skipping the report must not change a single trained quantity.
     assert torch.equal(without_report.loss, with_report.loss)
     assert torch.equal(without_report.total_loss, with_report.total_loss)
@@ -1047,7 +1103,8 @@ def test_diagnostics_can_be_skipped_without_touching_the_loss(dumped_scene):
 
 
 def test_collecting_the_report_moves_no_gradient(dumped_scene):
-    """Diagnostics are read-only measurement and must not be able to move a weight.
+    """The velocity residual is read-only measurement and must not be able to
+    move a weight.
 
     The loss values are pinned above; this pins the backward too, which is what the
     exit gates ultimately read through the trained model.
@@ -1077,36 +1134,10 @@ def test_collecting_the_report_moves_no_gradient(dumped_scene):
     with_report, with_track_grad, with_confidence_grad = run(True)
     without_report, without_track_grad, without_confidence_grad = run(False)
 
-    assert with_report.diagnostics is not None
-    assert without_report.diagnostics is None
+    assert with_report.velocity_stats is not None
+    assert without_report.velocity_stats is None
     assert torch.equal(with_track_grad, without_track_grad)
     assert torch.equal(with_confidence_grad, without_confidence_grad)
-
-
-def test_the_resolved_alpha_anchors_the_reported_relative_grid(dumped_scene):
-    """Auto-alpha is resolved inside the loss and is what sets the run's own
-    confidence scale.  If it did not reach the report, the relative grid would have
-    nothing to anchor to and would silently go missing."""
-
-    correspondences, _ = build_anchor_correspondences(dumped_scene)
-    raw, query_anchors = _perfect_raw_tracks(dumped_scene, correspondences)
-    raw["track_multi"] = raw["track_multi"] + 0.3
-    raw["conf_track_multi"] = torch.full(raw["track_multi"].shape[:-1], 120.0)
-
-    result = sparse_tracking_loss(
-        raw, dumped_scene, correspondences, _identity_alignment(), query_anchors,
-        confidence_weight=1.0,
-    )
-    report = result.diagnostics
-
-    assert result.confidence_alpha is not None
-    assert report["implied_optimal_confidence"] == pytest.approx(
-        result.confidence_alpha / report["mean_error"]
-    )
-    first = report["relative_tau_grid"][0]
-    assert first["tau"] == pytest.approx(
-        first["multiple"] * report["implied_optimal_confidence"]
-    )
 
 
 def test_nonfinite_confidence_samples_are_dropped_and_counted(dumped_scene):
@@ -2212,7 +2243,6 @@ def test_total_loss_is_the_position_loss_when_confidence_is_disabled(dumped_scen
     assert result.confidence_loss is None
     assert result.confidence_alpha is None
     assert result.confidence_sample_count is None
-    assert result.diagnostics is None
     assert result.loss_breakdown is None
 
 
@@ -2238,8 +2268,12 @@ def test_confidence_term_supervises_samples_the_position_mask_drops(dumped_scene
 
     assert result.sample_count == correspondences.count * 8 - 1
     assert result.confidence_sample_count == correspondences.count * 8
-    assert result.diagnostics["occluded_count"] == 1
-    assert result.diagnostics["visible_count"] == correspondences.count * 8 - 1
+    # The one occluded sample is in the confidence set and out of the
+    # position mask; every other sample is in both.
+    assert int((result.confidence_mask & ~result.target_mask).sum()) == 1
+    assert int((result.confidence_mask & result.target_mask).sum()) == (
+        correspondences.count * 8 - 1
+    )
 
 
 def test_auto_alpha_puts_the_optimum_at_the_gathered_operating_point(dumped_scene):
@@ -2258,13 +2292,12 @@ def test_auto_alpha_puts_the_optimum_at_the_gathered_operating_point(dumped_scen
         query_anchors,
         confidence_weight=1.0,
     )
-    diagnostics = result.diagnostics
+    mean_confidence = 200.0
+    mean_error = float(result.per_sample_error[result.confidence_mask].mean())
 
-    assert result.confidence_alpha == pytest.approx(
-        diagnostics["mean_confidence"] * diagnostics["mean_error"]
-    )
-    assert result.confidence_alpha / diagnostics["mean_error"] == pytest.approx(
-        diagnostics["mean_confidence"],
+    assert result.confidence_alpha == pytest.approx(mean_confidence * mean_error)
+    assert result.confidence_alpha / mean_error == pytest.approx(
+        mean_confidence,
         rel=1e-5,
     )
 

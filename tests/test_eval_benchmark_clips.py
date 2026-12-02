@@ -351,6 +351,71 @@ OPENING_IDS = [
 ]
 
 
+@pytest.mark.parametrize("visual, refused", [("a", False), ("c", True)])
+def test_a_benchmark_run_checks_its_visual_scenes_and_never_reads_the_list(
+    tmp_path, monkeypatch, capsys, visual, refused
+):
+    """Executed up to the model load with a clip set as the held-out set: an
+    --eval_visual_scenes name outside the set is refused before the load, one
+    in it reaches the load, and the --val_scenes_file the set replaces is
+    never read -- not parsed, not looked up in a pool, its root not checked."""
+
+    import random
+
+    from test_trainer_loop import _ModelLoad, _stub_mvtracker
+
+    clips = tmp_path / "set"
+    for name in ("a", "b"):
+        _clip(clips, name)
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", [_record(step=0)])
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    (tmp_path / "val.json").write_text("not json")
+    builds = _stub_mvtracker(monkeypatch, scenes=["0000"])
+
+    def load(*args, **kwargs):
+        raise _ModelLoad
+
+    monkeypatch.setattr(train_cli.Arc, "from_pretrained", load)
+    monkeypatch.setattr(train_cli, "install_signal_handlers", lambda: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--manifest", str(manifest),
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(tmp_path / "out"),
+            "--val_scenes_file", str(tmp_path / "val.json"),
+            "--val_data_root", str(tmp_path / "absent"),
+            "--eval_benchmark_clips", str(clips),
+            "--val_cameras", "0", "1",
+            "--val_seq_len", "4",
+            "--size", "56",
+            "--eval_visual_scenes", visual,
+        ],
+    )
+
+    states = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    try:
+        if refused:
+            with pytest.raises(SystemExit) as exit_info:
+                train_cli.main()
+            assert exit_info.value.code == 2
+            assert "--eval_visual_scenes names ['c'], which are not held-out" in (
+                capsys.readouterr().err
+            )
+        else:
+            with pytest.raises(_ModelLoad):
+                train_cli.main()
+    finally:
+        random.setstate(states[0])
+        np.random.set_state(states[1])
+        torch.set_rng_state(states[2])
+    assert builds == []
+
+
 @pytest.mark.parametrize("make, message", OPENING, ids=OPENING_IDS)
 def test_what_opening_the_clip_set_reveals_is_refused(tmp_path, make, message):
     with pytest.raises(ValueError, match=message):

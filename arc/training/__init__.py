@@ -5,13 +5,7 @@ from .checkpoint import (
     load_temporal_tracking_checkpoint,
     read_temporal_patch_metadata,
 )
-from .diagnostics import (
-    CONFIDENCE_DIAGNOSTICS_VERSION,
-    DEFAULT_CONFIDENCE_TAU_MULTIPLES,
-    DEFAULT_CONFIDENCE_TAUS,
-    confidence_occlusion_diagnostics,
-    temporal_velocity_stats,
-)
+from .diagnostics import temporal_velocity_stats
 from .dumped_kubric import (
     DumpedKubricScene,
     ImageTransform,
@@ -79,6 +73,7 @@ from .sparse_tracking import (
     build_anchor_correspondences,
     camera_major_layout,
     compose_predicted_metric,
+    DegenerateAlignmentError,
     fit_scene_sim3,
     gather_at_correspondences,
     gather_query_anchor_points,
@@ -101,9 +96,6 @@ from .visual_dump import (
 )
 
 __all__ = [
-    "CONFIDENCE_DIAGNOSTICS_VERSION",
-    "DEFAULT_CONFIDENCE_TAUS",
-    "DEFAULT_CONFIDENCE_TAU_MULTIPLES",
     "ELIGIBILITY_ASSIGNMENT_RULE",
     "ELIGIBILITY_PRIORITY_RULE",
     "ELIGIBILITY_REJECTION_STAGES",
@@ -122,7 +114,7 @@ __all__ = [
     "build_anchor_correspondences",
     "compose_predicted_metric",
     "compose_tracking_loss",
-    "confidence_occlusion_diagnostics",
+    "DegenerateAlignmentError",
     "fit_scene_sim3",
     "gather_at_correspondences",
     "aligned_query_anchors",

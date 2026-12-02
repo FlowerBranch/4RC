@@ -199,12 +199,18 @@ def test_the_helper_refuses_a_geometry_patch_before_building(
     """Both callers feed frames with no depth map and no camera vector, and
     the encoder skips a missing injection silently, so such a patch would load
     cleanly and run with its trained injection never used. Refused by name,
-    before the base model is paid for."""
+    from the header alone: before the base is hashed (a read of the whole
+    weights file) and before it is built."""
 
     trained = _TinyHubArc(freeze="none")
     trained.set_freeze("temporal_tracking", depth_input=depth_input, camera_input=camera_input)
-    patch = _trainer_patch(trained, tmp_path / "patch")
+    patch = _trainer_patch(trained, tmp_path / "patch", base_weights="sha256:" + "0" * 64)
     monkeypatch.setattr(Arc, "from_pretrained", staticmethod(_never_built))
+    monkeypatch.setattr(
+        patch_checkpoint,
+        "base_weights_identity",
+        lambda checkpoint_dir: pytest.fail("hashed the base before the header refusal"),
+    )
 
     with pytest.raises(ValueError) as refused:
         load_temporal_patch_model("hub/4rc", patch, device=_CPU)
@@ -313,9 +319,9 @@ def test_a_malformed_merge_setting_is_refused_by_both_readers(tmp_path, settings
 
     patch = _settings_patch(tmp_path, settings)
 
-    with pytest.raises(RuntimeError, match=match):
+    with pytest.raises(ValueError, match=match):
         read_temporal_patch_metadata(patch)
-    with pytest.raises(RuntimeError, match=match):
+    with pytest.raises(ValueError, match=match):
         load_temporal_tracking_checkpoint(_TinyHubArc(freeze="temporal_tracking"), patch)
 
 
@@ -411,9 +417,9 @@ def test_a_malformed_base_weights_setting_is_refused_by_both_readers(tmp_path, s
 
     patch = _settings_patch(tmp_path, {"base_weights": stored})
 
-    with pytest.raises(RuntimeError, match="base_weights must be a string or absent"):
+    with pytest.raises(ValueError, match="base_weights must be a string or absent"):
         read_temporal_patch_metadata(patch)
-    with pytest.raises(RuntimeError, match="base_weights must be a string or absent"):
+    with pytest.raises(ValueError, match="base_weights must be a string or absent"):
         load_temporal_tracking_checkpoint(_TinyHubArc(freeze="temporal_tracking"), patch)
     assert (
         read_temporal_patch_metadata(_settings_patch(tmp_path, {"base_weights": None}))[
@@ -548,13 +554,93 @@ def test_with_a_patch_the_time_indices_are_bounded_by_the_patch_table_after_the_
     assert len(seen["inference"]) == 1
 
 
-def test_inference_refuses_a_geometry_patch(inference_main, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "damage", ["text", "empty", "no_directory", "directory", "hello", "log", "bad_record"]
+)
+def test_a_damaged_patch_is_refused_naming_the_file_by_both_readers(tmp_path, damage):
+    """Whatever class torch raises for a file it cannot read, both readers of
+    a patch refuse it as a ValueError naming the file and torch's class, with
+    torch's error as the cause -- so inference.py and eval/track/launch.py,
+    which catch ValueError, end it at the command line."""
+
+    from test_trainer_loop import write_damaged_torch_file
+
+    patch = write_damaged_torch_file(tmp_path / "patch.pt", damage)
+
+    for read in (
+        lambda: read_temporal_patch_metadata(patch),
+        lambda: load_temporal_tracking_checkpoint(_TinyHubArc(freeze="temporal_tracking"), patch),
+    ):
+        with pytest.raises(ValueError, match="cannot be read as a temporal-tracking patch: ") as refused:
+            read()
+        assert str(patch) in str(refused.value)
+        cause = refused.value.__cause__
+        assert cause is not None
+        assert f": {type(cause).__name__}: " in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["geometry", "another_base", "missing_base", "retired_mode", "not_a_patch", "empty",
+     "truncated", "missing"],
+)
+def test_inference_refuses_an_unusable_patch_at_the_command_line(
+    inference_main, monkeypatch, tmp_path, capsys, case
+):
+    """Every refusal of the patch, or of the base it would run on, ends with
+    the parser's exit code and the reason, before the base is built: a
+    geometry patch this script cannot feed, a patch trained on another base,
+    a --checkpoint_dir holding no weights to compare (an OSError), a freeze
+    mode this code no longer knows, a file that is no patch (text, and a zip
+    truncated past its first record, which torch reads as EINVAL), an empty
+    file (a non-regression case: EOFError was always caught), and a path that
+    does not exist."""
+
     run, seen = inference_main
     monkeypatch.setattr(patch_checkpoint, "load_temporal_patch_model", load_temporal_patch_model)
+    extra = []
+    if case == "geometry":
+        patch, said = _depth_patch(tmp_path / "patch"), "--depth_input"
+    elif case == "another_base":
+        trained = _TinyHubArc(freeze="temporal_tracking")
+        patch = _trainer_patch(
+            trained, tmp_path / "patch", base_weights="sha256:" + "0" * 64
+        )
+        monkeypatch.setattr(
+            patch_checkpoint, "base_weights_identity", lambda path: "sha256:" + "1" * 64
+        )
+        said = "was trained against base weights sha256:0000"
+    elif case == "missing_base":
+        trained = _TinyHubArc(freeze="temporal_tracking")
+        patch = _trainer_patch(trained, tmp_path / "patch", base_weights="sha256:" + "0" * 64)
+        (tmp_path / "empty_base").mkdir()
+        extra = ["--checkpoint_dir", str(tmp_path / "empty_base")]
+        said = "holds no model.safetensors"
+    elif case == "retired_mode":
+        patch = _trainer_patch(_TinyHubArc(freeze="temporal_tracking"), tmp_path / "patch")
+        payload = torch.load(patch, weights_only=True)
+        payload["freeze_mode"] = "temporal_tracking_late_global"
+        torch.save(payload, patch)
+        said = "trained under freeze mode 'temporal_tracking_late_global', which this code"
+    elif case in ("not_a_patch", "empty", "truncated"):
+        written = _trainer_patch(_TinyHubArc(freeze="temporal_tracking"), tmp_path / "whole")
+        patch = tmp_path / "patch.pt"
+        patch.write_bytes(
+            {
+                "not_a_patch": b"not a checkpoint",
+                "empty": b"",
+                "truncated": written.read_bytes()[: written.stat().st_size // 2],
+            }[case]
+        )
+        said = "cannot be read as a temporal-tracking patch"
+    else:
+        patch, said = tmp_path / "missing.pt", "missing.pt"
 
-    with pytest.raises(ValueError, match="--depth_input"):
-        run("--temporal_patch", str(_depth_patch(tmp_path / "patch")))
+    with pytest.raises(SystemExit) as excinfo:
+        run("--temporal_patch", str(patch), *extra)
 
+    assert excinfo.value.code == 2
+    assert said in capsys.readouterr().err
     assert seen["from_pretrained"] == []
 
 
@@ -691,12 +777,32 @@ def test_the_oom_retry_runs_the_patch_with_the_same_keywords(
     assert model.calls == [(patched, (378, 504)), (patched, (252, 336))]
 
 
-def test_launch_refuses_a_geometry_patch_before_building(launch_eval, tmp_path):
+def test_launch_refuses_a_geometry_patch_before_building(launch_eval, tmp_path, capsys):
     run, built = launch_eval
 
-    with pytest.raises(ValueError, match="--depth_input"):
+    with pytest.raises(SystemExit) as excinfo:
         run("kubric", "--temporal_patch", str(_depth_patch(tmp_path / "patch")))
 
+    assert excinfo.value.code == 2
+    assert "--depth_input" in capsys.readouterr().err
+    assert built == []
+
+
+def test_launch_refuses_a_base_it_cannot_hash_at_the_command_line(launch_eval, tmp_path, capsys):
+    """A patch that records its base, run on a --checkpoint_dir holding no
+    weights to compare: the hash's OSError ends at the command line too."""
+
+    run, built = launch_eval
+    patch = _trainer_patch(
+        _TinyHubArc(freeze="temporal_tracking"), tmp_path / "patch", base_weights="sha256:" + "0" * 64
+    )
+    (tmp_path / "empty_base").mkdir()
+
+    with pytest.raises(SystemExit) as excinfo:
+        run("kubric", "--temporal_patch", str(patch), "--checkpoint_dir", str(tmp_path / "empty_base"))
+
+    assert excinfo.value.code == 2
+    assert "holds no model.safetensors" in capsys.readouterr().err
     assert built == []
 
 

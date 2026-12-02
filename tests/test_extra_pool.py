@@ -928,6 +928,49 @@ def test_a_dead_extra_pool_on_a_small_share_aborts_by_its_own_rule(tmp_path):
         _drive(tmp_path / "mixed", _loop_args(tmp_path, extra_pool="/clips", **settings), plans, provider=provider)
 
 
+def test_an_unalignable_extra_pool_on_a_small_share_aborts_by_its_own_fraction(tmp_path):
+    """Every extra-pool scene loads but none can be aligned: a quarter of the
+    steps, under a 30% bound, so the run-wide fraction never fires and the run
+    would train on Kubric alone. The pool's own fraction stops it once that
+    pool has 50 attempts, naming the pool, the reason and its likely cause."""
+
+    plans = _mixed_plans(240, every=4)
+
+    def step_fn(*, plan, step, learning_rates, **_):
+        if plan.data_root == "/clips":
+            raise train_cli.UnalignableSceneError(
+                "The step's reconstruction cannot be aligned to the scene: Degenerate "
+                "Sim(3): only 2 valid point pairs",
+                scene=plan.seq_name,
+                eligibility={"total_query_count": 4},
+            )
+        return _outcome(step, plan, learning_rates)
+
+    def provider(plan):
+        return SimpleNamespace(name=plan.seq_name)
+
+    settings = dict(num_steps=240, scene_pool="/kubric", max_unsupervisable_fraction=0.3)
+    single = _drive(
+        tmp_path / "single", _loop_args(tmp_path, **settings), plans,
+        provider=provider, step_fn=step_fn,
+    )
+    assert single["completed_steps"] == 240
+    assert [record["reason"] for record in single["unsupervisable_steps"]] == ["degenerate_alignment"] * 60
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"extra_pool: 50 of 50 steps loaded a scene they could not supervise "
+            r"\(100\.0% > --max_unsupervisable_fraction 30\.0%\)\. This is not a few bad "
+            r"scenes: 50 degenerate_alignment, a reconstruction the Sim\(3\) cannot be fitted to"
+        ),
+    ):
+        _drive(
+            tmp_path / "mixed", _loop_args(tmp_path, extra_pool="/clips", **settings), plans,
+            provider=provider, step_fn=step_fn,
+        )
+
+
 def test_a_pool_that_fails_intermittently_resets_its_own_streak(tmp_path):
     """Every other extra-pool clip fails: never two in a row from that pool, so
     its consecutive rule must not fire -- each load from the pool ends its streak."""

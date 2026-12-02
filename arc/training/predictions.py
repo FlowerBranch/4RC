@@ -80,8 +80,9 @@ is whether it could run on an unlabelled video.
 **An inert default threshold on the first real run is expected, not a bug.**  One
 archived run resolved its alpha at ``1.0624757247242371``; at
 ``d = 0.10`` that puts tau at 10.6, below the p05 near 36 that
-``arc.training.diagnostics`` records for the channel.  So the default ``occ`` may
-be all-visible and ``predicted_occluded_fraction`` at or near zero.  That follows
+``arc.training.runtime.confidence_stats`` records for the channel.  So the
+default ``occ`` may be all-visible and ``predicted_occluded_fraction`` at or
+near zero.  That follows
 from where ``d`` sits, not only from a barely supervised channel: at the term's
 optimum ``conf = alpha/err``, the default calls a point occluded only once its
 own Huber error passes 0.10, about 2 m on each axis.  It is not this file

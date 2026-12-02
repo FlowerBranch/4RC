@@ -51,17 +51,26 @@ def benchmark():
 
 def test_without_a_benchmark_the_scene_list_is_on_the_training_provider(tmp_path):
     """Without a benchmark the held-out set is the scene list, on the training
-    provider; without a scene list either, there is none."""
+    provider; without a scene list either, there is none -- nor at
+    --eval_every 0, where nothing would score one, so the list is not read."""
 
     scenes = tmp_path / "val.json"
     scenes.write_text(json.dumps(["0000"]))
     provider = object()
-    plain = _loop_args(tmp_path, val_scenes_file=str(scenes), val_data_root="/held")
+    plain = _loop_args(
+        tmp_path, val_scenes_file=str(scenes), val_data_root="/held", eval_every=500
+    )
     listed = train_cli._held_out_set(plain, provider, None)
     assert listed.scene_provider is provider and listed.benchmark is None
     assert listed.plans == train_cli._val_plans(plain)
     assert train_cli._held_out_set(
-        _loop_args(tmp_path, val_scenes_file=None), provider, None
+        _loop_args(tmp_path, val_scenes_file=None, eval_every=500), provider, None
+    ) is None
+    scenes.write_text("not json")
+    assert train_cli._held_out_set(
+        _loop_args(tmp_path, val_scenes_file=str(scenes), val_data_root="/held"),
+        provider,
+        None,
     ) is None
 
 
@@ -213,6 +222,50 @@ def test_a_scene_no_seated_anchor_reaches_still_writes_every_query(tmp_path, mon
     }
     # Only the scored scene ran a forward: two, the plain arm and the shuffled.
     assert len(model.forward_slots) == 2
+
+
+def test_a_scene_whose_alignment_is_degenerate_is_skipped_and_still_writes_every_query(
+    tmp_path, monkeypatch, benchmark
+):
+    """A reconstruction the Sim(3) cannot be fitted to ends neither the eval
+    nor the run: the scene is recorded with its reason, its bundle still holds
+    every query as the fallback row, and its accounting still sums to the
+    query count -- every eligible query rejected at the alignment."""
+
+    import arc.training as training
+
+    clips = _kubric_set(tmp_path, benchmark)
+    args = _args(tmp_path, clips)
+    held_out = train_cli._held_out_set(args, object(), _open(args))
+    _plant_pointmaps(monkeypatch, held_out.scene_provider(held_out.plans[1]))
+    fit = training.fit_scene_sim3
+    calls = []
+
+    def first_degenerate(raw, scene):
+        calls.append(scene)
+        if len(calls) == 1:
+            raise training.DegenerateAlignmentError(
+                "Degenerate Sim(3): source points are collinear"
+            )
+        return fit(raw, scene)
+
+    monkeypatch.setattr(training, "fit_scene_sim3", first_degenerate)
+
+    metrics, _ = _evaluate(tmp_path, held_out)
+
+    (skipped,) = metrics["skipped_scenes"]
+    assert (skipped["scene"], skipped["reason"]) == ("1", "degenerate_alignment")
+    assert metrics["scenes"] == 1
+    bundle = _bundle(tmp_path, "1")
+    assert np.array_equal(bundle["conf"], np.zeros_like(bundle["conf"]))
+    assert bundle["occ"].all()
+    counts = metrics["eval_benchmark"]["per_scene"][0]
+    assert counts["skipped"] is True and counts["admitted_by_start_time"] == {}
+    assert sum(counts["unanchored_by_start_time"].values()) == counts["query_count"]
+    assert sum(counts["unanchored_rejected"].values()) == counts["query_count"]
+    assert counts["unanchored_rejected"]["degenerate_alignment"] == (
+        skipped["eligibility"]["eligible_query_count"]
+    ) > 0
 
 
 def test_the_scene_line_counts_every_benchmark_query(tmp_path, monkeypatch, benchmark, capsys):

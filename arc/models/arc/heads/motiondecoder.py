@@ -116,7 +116,9 @@ class RefinementInput:
     graph would chain the iterations back together, and the trainer's next
     backward would fail on a freed graph, far from the cause. The cloud
     comes detached from predicted_pointmaps by construction and is only
-    ever read under no_grad, so it needs no such check.
+    ever read under no_grad, so it needs no such check. Its finiteness is
+    not assumed either: TrackRefiner never reads a non-finite cloud point,
+    and a patch whose own anchor point is non-finite reads no neighbour.
     """
 
     previous_field: torch.Tensor
@@ -364,11 +366,30 @@ class TrackRefiner(nn.Module):
                 refinement.anchor_xyz[:, None].float() + field_at_centres
             ).reshape(B * R, P, 3)
             cloud = key_xyz.reshape(B * R, key_count, 3).float()
-            distances = torch.cdist(estimate, cloud)                            # (B*R, P, Nk)
+            # A non-finite point is never read, the carry's rule above applied
+            # to the cloud: the depth head's exp can overflow at a pixel no loss
+            # reads, and one NaN here would make its offsets NaN, and through
+            # read_proj (0 * NaN is NaN) every token of the pass. Each distance
+            # reads one estimate and one key, so a non-finite point spoils only
+            # its own column (or row) of distances. A non-finite key's column is
+            # set to rank last -- explicitly, though PyTorch's topk already ranks
+            # NaN and inf last on CPU and CUDA, so the choice does not rest on
+            # that policy -- and it is chosen only when the row holds fewer
+            # finite keys than neighbours, and then reads nothing; a patch whose
+            # own estimate is non-finite reads nothing at all, whatever its row
+            # picked. Every mask is all-true on a finite cloud, where this is
+            # the plain read exactly.
+            cloud_finite = torch.isfinite(cloud).all(dim=-1)                       # (B*R, Nk)
+            estimate_finite = torch.isfinite(estimate).all(dim=-1)                 # (B*R, P)
+            distances = torch.cdist(estimate, cloud)                                # (B*R, P, Nk)
+            distances.masked_fill_(~cloud_finite[:, None, :], float("inf"))
             indices = distances.topk(self.neighbours, dim=-1, largest=False).indices
             row = torch.arange(B * R, device=indices.device)[:, None, None]
+            read = estimate_finite[..., None] & cloud_finite[row, indices]         # (B*R, P, k)
             neighbour_xyz = cloud[row, indices]                                   # (B*R, P, k, 3)
-            offsets = neighbour_xyz - estimate[:, :, None, :]
+            offsets = torch.where(
+                read[..., None], neighbour_xyz - estimate[:, :, None, :], 0.0
+            )
         # (3) Correlation, with grad: MVTracker's einsum, divided by the square
         # root of the CORRELATION width. MVTracker writes it as
         # sqrt(self.C / self.groups) at groups=1 (mvtracker.py:833), and its
@@ -382,12 +403,14 @@ class TrackRefiner(nn.Module):
         correlation = torch.einsum(
             "bpc,bpkc->bpk", query_features, neighbour_features
         ) / (self.correlation_dim ** 0.5)
+        # A neighbour the mask above does not read contributes nothing.
+        correlation = torch.where(read, correlation, 0.0)
         # (4) [corr, offset] per neighbour, concatenated the way corr_sample
         # concatenates (mvtracker.py:838-840), projected to the token width.
-        read = torch.cat(
+        features = torch.cat(
             [correlation[..., None], offsets.to(correlation.dtype)], dim=-1
         ).reshape(B * R, P, self.neighbours * (1 + 3))
-        read_term = self.read_proj(read)
+        read_term = self.read_proj(features)
         # (5) The dense field, patch-embedded in PatchEmbed's flatten order.
         _, _, H, W, _ = previous_field.shape
         field_term = (

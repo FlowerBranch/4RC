@@ -38,8 +38,9 @@ def get_args_parser():
             "--merge_synchronized_slots, the merged head, here at one camera. A "
             "patch trained with --depth_input or --camera_input is refused: this "
             "eval feeds neither input. So is one on a --checkpoint_dir other "
-            "than the base it trained against, compared by a hash of the "
-            "weights; one written before the trainer stored that hash loads "
+            "than the base it trained against, compared by a hash of its "
+            "config.json and weights file; one written before the trainer "
+            "stored that hash loads "
             "with a warning. Not an exact replay of training: the eval "
             "attaches no time_index, so the patch's time-index table is never "
             "read. The trainer numbers each window's times from 0, so only the "
@@ -51,7 +52,8 @@ def get_args_parser():
 
 
 def main():
-    args = get_args_parser().parse_args()
+    parser = get_args_parser()
+    args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
 
     random.seed(args.seed)
@@ -68,9 +70,16 @@ def main():
     if args.temporal_patch:
         from arc.training.checkpoint import load_temporal_patch_model
 
-        model, forward_kwargs = load_temporal_patch_model(
-            checkpoint, args.temporal_patch, device=device
-        )
+        # Every refusal of the patch, or of the base it would run on, ends at
+        # the command line: the header's and the base's before the base is
+        # built, the strict load's (a key set or shape the base does not
+        # match) after it.
+        try:
+            model, forward_kwargs = load_temporal_patch_model(
+                checkpoint, args.temporal_patch, device=device
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     else:
         model = Arc.from_pretrained(checkpoint).to(device)
         forward_kwargs = {}

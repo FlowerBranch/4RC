@@ -28,10 +28,7 @@ from arc.models.arc.utils.transform import (
     predicted_pointmaps as _predicted_pointmaps,
     unproject_pose_encoding,
 )
-from arc.training.diagnostics import (
-    confidence_occlusion_diagnostics,
-    temporal_velocity_stats,
-)
+from arc.training.diagnostics import temporal_velocity_stats
 from arc.training.dumped_kubric import DumpedKubricScene, validate_query_points
 from arc.training.losses import (
     adjacent_pair_indices,
@@ -235,7 +232,6 @@ class SparseTrackingLossResult:
     # not on the weight, and so present on the zero-weight fast path too.
     velocity_stats: dict | None = None
     loss_breakdown: dict | None = None
-    diagnostics: dict | None = None
 
     def __post_init__(self) -> None:
         if self.total_loss is None:
@@ -351,6 +347,41 @@ def _metric_pointmap_at_anchor(
     return world_points, valid
 
 
+class DegenerateAlignmentError(ValueError):
+    """The scene's reconstruction gives no well-posed Sim(3): too few usable
+    point pairs, collinear ones, or no finite depth confidence to select them.
+
+    A property of one scene's prediction, not of the code or the flags, so the
+    trainer skips the step (or the held-out scene) and counts it rather than
+    ending the run. Parameter and shape errors stay plain ``ValueError``.
+    """
+
+
+def _require_well_posed(
+    source: np.ndarray, destination: np.ndarray, stage: str
+) -> None:
+    """Refuse a point set no Sim(3) is determined by, before fitting one.
+
+    At least three pairs, and neither side collinear: the rotation about a
+    line is free. Checked before the first estimate and again after every
+    robust trim, which can leave a collinear subset of a well-posed set.
+    """
+
+    if source.shape[0] < 3:
+        raise DegenerateAlignmentError(
+            f"Degenerate Sim(3){stage}: only {source.shape[0]} valid point pairs"
+        )
+    for points, side in ((source, "source"), (destination, "target")):
+        singular_values = np.linalg.svd(
+            points - points.mean(axis=0, keepdims=True), compute_uv=False
+        )
+        tolerance = max(singular_values[0] * 1e-8, 1e-12)
+        if np.count_nonzero(singular_values > tolerance) < 2:
+            raise DegenerateAlignmentError(
+                f"Degenerate Sim(3){stage}: {side} points are collinear"
+            )
+
+
 def fit_scene_sim3(
     raw_predictions: dict,
     scene: DumpedKubricScene,
@@ -403,7 +434,9 @@ def fit_scene_sim3(
             )
         finite_confidence = np.isfinite(confidence)
         if not finite_confidence.any():
-            raise ValueError("No finite depth confidence values for Sim(3) alignment")
+            raise DegenerateAlignmentError(
+                "No finite depth confidence values for Sim(3) alignment"
+            )
         threshold = np.percentile(
             confidence[finite_confidence],
             confidence_percentile,
@@ -421,34 +454,7 @@ def fit_scene_sim3(
         chosen = np.linspace(0, source.shape[0] - 1, max_points, dtype=np.int64)
         source = source[chosen]
         destination = destination[chosen]
-    if source.shape[0] < 3:
-        raise ValueError(
-            f"Degenerate Sim(3): only {source.shape[0]} valid point pairs"
-        )
-    centered = source - source.mean(axis=0, keepdims=True)
-    singular_values = np.linalg.svd(centered, compute_uv=False)
-    tolerance = max(singular_values[0] * 1e-8, 1e-12)
-    if np.count_nonzero(singular_values > tolerance) < 2:
-        raise ValueError("Degenerate Sim(3): source points are collinear")
-    destination_centered = destination - destination.mean(
-        axis=0,
-        keepdims=True,
-    )
-    destination_singular_values = np.linalg.svd(
-        destination_centered,
-        compute_uv=False,
-    )
-    destination_tolerance = max(
-        destination_singular_values[0] * 1e-8,
-        1e-12,
-    )
-    if (
-        np.count_nonzero(
-            destination_singular_values > destination_tolerance
-        )
-        < 2
-    ):
-        raise ValueError("Degenerate Sim(3): target points are collinear")
+    _require_well_posed(source, destination, "")
 
     scale, rotation, translation = estimate_sim3(
         source,
@@ -459,8 +465,9 @@ def fit_scene_sim3(
         transformed = scale * (source @ rotation.T) + translation
         residuals = np.linalg.norm(transformed - destination, axis=-1)
         keep = residuals <= np.percentile(residuals, 80.0)
-        if keep.sum() < 3:
-            raise ValueError("Degenerate Sim(3) after robust residual trimming")
+        _require_well_posed(
+            source[keep], destination[keep], " after robust residual trimming"
+        )
         scale, rotation, translation = estimate_sim3(
             source[keep],
             destination[keep],
@@ -1912,10 +1919,8 @@ def sparse_tracking_loss(
     than one step should resolve it once and pass the value back in, so the target
     does not move underneath the optimizer.
 
-    ``collect_diagnostics=False`` skips the occlusion report and the velocity
-    residual.  Both cost a device sync per reported figure, and a training step
-    throws them away -- only the initial and final evaluations are ever written
-    to ``run_summary.json``.
+    ``collect_diagnostics=False`` skips the velocity residual.  It costs a
+    device sync per reported figure, and a training step throws it away.
 
     ``merge_synchronized_slots=True`` scores a merged head: ``track_multi``
     carries one field per semantic time index instead of one per observation
@@ -2020,12 +2025,14 @@ def sparse_tracking_loss(
     if not torch.isfinite(query_anchor_points).all():
         raise FloatingPointError("Query pointmap anchor contains NaN or Inf")
 
+    # The visibility the targets carry is folded into target_mask already;
+    # nothing below reads it on its own.
     if merge_synchronized_slots:
-        target_positions, target_visible, target_finite, target_mask = (
+        target_positions, _, target_finite, target_mask = (
             sparse_targets_per_time(scene, correspondence)
         )
     else:
-        target_positions, target_visible, target_finite, target_mask = sparse_targets(
+        target_positions, _, target_finite, target_mask = sparse_targets(
             scene,
             correspondence,
         )
@@ -2157,7 +2164,6 @@ def sparse_tracking_loss(
     confidence_sample_count = None
     confidence_dropped = None
     per_sample_error = None
-    diagnostics = None
     if confidence_weight > 0.0:
         # The confidence set deliberately drops the visibility mask and keeps only
         # finiteness. Occluded samples are where the error is large, so they are the
@@ -2202,18 +2208,6 @@ def sparse_tracking_loss(
         terms["confidence"] = confidence_loss
         weights["confidence"] = confidence_weight
         confidence_sample_count = int(confidence_mask.sum().item())
-        if collect_diagnostics:
-            # Alpha is what sets the run's own confidence scale (conf* = alpha/err), so
-            # the report needs it to put its tau grid where this model actually is.
-            # Resolved just above, so it is a float here whether it was passed or
-            # auto-calibrated.
-            diagnostics = confidence_occlusion_diagnostics(
-                confidence,
-                per_sample_error,
-                target_visible,
-                confidence_mask,
-                confidence_alpha=float(confidence_alpha),
-            )
 
     total_loss, breakdown = compose_tracking_loss(terms, weights)
     return SparseTrackingLossResult(
@@ -2236,7 +2230,6 @@ def sparse_tracking_loss(
         velocity_pair_count=velocity_pair_count,
         velocity_stats=velocity_stats,
         loss_breakdown=breakdown,
-        diagnostics=diagnostics,
     )
 
 

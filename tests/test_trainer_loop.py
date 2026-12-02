@@ -22,6 +22,8 @@ import json
 import re
 import signal
 import sys
+import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,6 +57,7 @@ from arc.training.schedule import (
 from arc.training.trainer_state import (
     build_trainer_state,
     capture_rng_state,
+    read_trainer_settings,
     read_trainer_state,
     restore_rng_state,
     save_atomically,
@@ -186,6 +189,99 @@ def test_rng_state_round_trips_across_all_four_streams():
     assert first == second
 
 
+def write_damaged_torch_file(path: Path, damage: str) -> Path:
+    """A file torch.load cannot read, damaged as ``damage`` says: text, an
+    empty file, a zip's magic with no central directory, a directory, a
+    text the weights-only unpickler reads as a memo lookup (KeyError) or an
+    empty stack (IndexError), or a real zip whose pickle record is that text."""
+
+    import zipfile
+
+    if damage == "directory":
+        path.mkdir()
+        return path
+    if damage == "bad_record":
+        whole = path.with_name(path.name + ".whole")
+        torch.save({"trainer_state_version": 1, "step": 2, "t": torch.ones(4)}, whole)
+        with zipfile.ZipFile(whole) as source, zipfile.ZipFile(path, "w") as target:
+            for info in source.infolist():
+                data = source.read(info.filename)
+                if info.filename.endswith("/data.pkl"):
+                    data = b"hello world\n"
+                target.writestr(info, data)
+        whole.unlink()
+        return path
+    path.write_bytes(
+        {
+            "text": b"not a checkpoint\n",
+            "empty": b"",
+            "no_directory": b"PK\x03\x04" + bytes(1000),
+            "hello": b"hello world\n",
+            "log": b"step 1 loss 0.5\nstep 2 loss 0.4\n",
+        }[damage]
+    )
+    return path
+
+
+@pytest.mark.parametrize(
+    "damage", ["text", "empty", "no_directory", "directory", "hello", "log", "bad_record"]
+)
+def test_an_unreadable_checkpoint_is_refused_naming_the_file(tmp_path, damage):
+    """torch raises any of several classes for a file it cannot read --
+    UnpicklingError, EOFError, RuntimeError, an OSError, and from the
+    weights-only unpickler KeyError or IndexError, which of them depending on
+    the torch version -- naming neither the file nor what it was read as;
+    under mmap a text file gets advice to re-save it with the zip format. Both
+    readers name the file and torch's class instead, with torch's error as the
+    cause, whatever the class."""
+
+    path = write_damaged_torch_file(tmp_path / "train_state.pt", damage)
+
+    for reader in (read_trainer_state, read_trainer_settings):
+        with pytest.raises(
+            ValueError, match=f"{re.escape(str(path))} cannot be read as a trainer checkpoint: "
+        ) as refused:
+            reader(path)
+        cause = refused.value.__cause__
+        assert cause is not None, reader.__name__
+        assert f": {type(cause).__name__}: " in str(refused.value), reader.__name__
+
+
+def test_the_settings_read_maps_the_tensors_and_the_state_read_loads_them(
+    tmp_path, monkeypatch
+):
+    """main()'s pre-check reads only the step and the settings, so its read
+    maps the optimizer state (several GB at production) instead of loading it;
+    run_training's restore loads it. Pinned by the arguments torch.load gets."""
+
+    import arc.training.trainer_state as trainer_state
+
+    path = tmp_path / "train_state.pt"
+    save_atomically(
+        build_trainer_state(
+            step=2,
+            optimizer=torch.optim.AdamW(_toy_model().parameters()),
+            base_learning_rates=[1e-3],
+        ),
+        path,
+    )
+    calls = []
+    load = torch.load
+
+    def recording_load(*args, **kwargs):
+        calls.append(kwargs)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(trainer_state.torch, "load", recording_load)
+
+    assert read_trainer_settings(path)["step"] == 2
+    assert read_trainer_state(path)["step"] == 2
+    assert calls == [
+        {"map_location": "cpu", "weights_only": True, "mmap": True},
+        {"map_location": "cpu", "weights_only": True},
+    ]
+
+
 def test_a_bare_temporal_patch_is_refused_as_a_resume_source():
     """It has no optimizer and no step, so resuming from it restarts training.
 
@@ -274,13 +370,14 @@ def _loop_args(tmp_path, **overrides):
         confidence_weight=0.0,
         sync_weight=0.0,
         velocity_weight=0.0,
-        # The point term and the preset it requires, at the parser's defaults:
-        # weight 0 under the global-attention preset, the contract every
-        # existing test assumes. point_weight is stored and refused like the
-        # weights above; _validate_args reads all three for the coupling, and
-        # main's build_optimizer reads the rate.
+        # The point term and the preset: weight 0, the contract every existing
+        # test assumes, under the temporal_tracking preset every test model
+        # carries (a resume refuses a checkpoint trained under another preset,
+        # before anything is restored). point_weight is stored and refused like
+        # the weights above; _validate_args reads all three for the coupling,
+        # and main's build_optimizer reads the rate.
         point_weight=0.0,
-        freeze_mode="temporal_tracking_global_attention",
+        freeze_mode="temporal_tracking",
         geometry_lr=None,
         # Head geometry: per-slot, the contract every existing test assumes.
         # _checkpoint_settings stores it and check_resume_settings refuses a
@@ -690,7 +787,6 @@ def test_a_resume_that_changes_the_held_out_cameras_is_refused(tmp_path):
         ("size", 512, 448),
         ("dataset_name", "kubric-multiview-v3", "kubric-multiview-v3-noise1cm"),
         ("min_shared_queries", 64, 32),
-        ("max_records", None, 100),
         ("base_weights", "sha256:" + "a" * 64, "sha256:" + "b" * 64),
     ],
 )
@@ -698,22 +794,157 @@ def test_a_resume_that_changes_a_newly_stored_setting_is_refused(tmp_path, key, 
     """Each changes what trains under a continued step counter: the knee the
     objective and the reported `loss` itself, the clip every update, size,
     dataset_name and min_shared_queries what the loader hands the plans,
-    max_records which manifest records are planned, base_weights the frozen
-    weights the patch trains against -- a hash, so its refusal names the
-    weights rather than a flag to restore. The same value continues with
-    nothing to say."""
+    base_weights the frozen weights the patch trains against -- a hash, so its
+    refusal names the files rather than a flag to restore. The same value
+    continues with nothing to say."""
 
     stored = train_cli._checkpoint_settings(_loop_args(tmp_path, **{key: before}))
     assert stored[key] == before
     with pytest.raises(RuntimeError, match=re.escape(f"carries {key}={before!r}")) as refused:
         train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{key: after}))
     remedy = (
-        "pass a --checkpoint_dir holding the weights the run trained from"
+        "pass a --checkpoint_dir holding the config.json and weights the run "
+        "trained from"
         if key == "base_weights"
-        else "restore the flag"
+        else "pass " + " ".join(train_cli._flag_tokens(key, before))
     )
     assert f"one run; {remedy}, or start a fresh run" in str(refused.value)
     assert train_cli.check_resume_settings(stored, _loop_args(tmp_path, **{key: before})) == []
+
+
+# One non-default value per refused flag, with the companion flags it needs
+# to validate, so a remedy's argv is parsed back under the real parser.
+_NON_DEFAULT_SETTINGS = {
+    "observation_budget": (24, []),
+    "stride": (3, []),
+    "min_views": (3, []),
+    "max_time_indices": (16, []),
+    "query_anchors": (["0:0", "1:0"], []),
+    "adaptive_query_anchors": (True, []),
+    "val_cameras": ([0, 1], []),
+    "val_seq_len": (12, []),
+    "kubric_max_depth": (12.0, []),
+    "size": (448, []),
+    "dataset_name": ("kubric-multiview-v3-noise1cm", []),
+    "min_shared_queries": (32, []),
+    "time_embedding_init": ("zeros", []),
+    "time_embedding_init_scale": (0.5, []),
+    "confidence_weight": (0.1, []),
+    "sync_weight": (0.1, []),
+    "velocity_weight": (0.1, []),
+    "point_weight": (
+        0.1, ["--freeze_mode", "temporal_tracking_global_attention_geometry"]
+    ),
+    "huber_delta_m": (0.1, []),
+    "merge_synchronized_slots": (True, []),
+    "depth_input": (True, []),
+    "camera_input": (True, []),
+    "refine_iters": (2, []),
+    "refine_gamma": (0.5, []),
+    "query_anchor_source": ("gt_depth", []),
+    "confidence_alpha": (1.5, ["--confidence_weight", "0.1"]),
+    "precision": ("32", []),
+    "grad_accum": (2, []),
+    "grad_clip": (0.5, []),
+}
+
+
+def test_every_refused_key_names_a_remedy_the_parser_reads_back():
+    """A refusal tells the operator what to pass to continue the run, and that
+    has to be right: every refused key is one of the four no flag names (the
+    base weights, WORLD_SIZE, --exclude_data_root's repeats and the sampled
+    stream's identity) or a flag whose remedy argv, parsed by the real parser
+    and validated, gives back the stored value -- the parser's default and one
+    other value, under the companion flags it needs."""
+
+    special = {"base_weights", "world_size", "excluded_data_roots", "scene_sampler"}
+    parser = train_cli.build_arg_parser()
+    options = {option for action in parser._actions for option in action.option_strings}
+    flags = [key for key in train_cli._RESUME_SETTINGS_REFUSED if key not in special]
+    assert set(flags) == set(_NON_DEFAULT_SETTINGS)
+
+    def round_trip(key, value, extra):
+        args = parser.parse_args(
+            ["--manifest", "m.jsonl", *extra, *train_cli._flag_tokens(key, value)]
+        )
+        train_cli._validate_args(args)
+        return train_cli._checkpoint_settings(args)[key]
+
+    plain = parser.parse_args(["--manifest", "m.jsonl"])
+    train_cli._validate_args(plain)
+    defaults = train_cli._checkpoint_settings(plain)
+    for key in flags:
+        assert f"--{key}" in options, key
+        assert round_trip(key, defaults[key], []) == defaults[key], key
+        value, extra = _NON_DEFAULT_SETTINGS[key]
+        assert value != defaults[key], key
+        assert round_trip(key, value, extra) == value, key
+        remedy = train_cli._resume_remedy(key, value, defaults[key])
+        tokens = train_cli._flag_tokens(key, value)
+        assert remedy == (f"pass {' '.join(tokens)}" if tokens else f"drop --{key}")
+
+
+def test_the_keys_no_flag_names_get_their_own_remedy():
+    """A pool index rebuilt in place changes only the stream's index hash, and
+    no flag restores it; a WORLD_SIZE change is a launch; the roots repeat a
+    flag; and a manifest/pool switch names the flag to swap. None of them may
+    say 'restore the flag'."""
+
+    from arc.training.scene_sampler import SAMPLER_IDENTITY_SOURCES
+
+    trained = {
+        "pool": "/pool",
+        "index_hash": "a" * 64,
+        "sampler_seed": 7,
+        "view_count_weights": "2:1",
+        "transform_probability": 1.0,
+    }
+    rebuilt = train_cli._resume_remedy("scene_sampler", trained, {**trained, "index_hash": "b" * 64})
+    assert rebuilt.startswith("restore the pool_index.json the run sampled (content hash aaaaaaaaaaaa")
+    assert "new stream no resume continues" in rebuilt
+    reseeded = train_cli._resume_remedy("scene_sampler", trained, {**trained, "sampler_seed": 8})
+    assert reseeded == "restore --sampler_seed 7"
+    with_extra = {**trained, "extra_pool": "/clips", "extra_pool_index_hash": "c" * 64, "extra_pool_weight": 0.2}
+    assert set(with_extra) == set(SAMPLER_IDENTITY_SOURCES)
+    assert "drop --extra_pool" in train_cli._resume_remedy("scene_sampler", trained, with_extra)
+    assert "--manifest in place of --scene_pool" in train_cli._resume_remedy(
+        "scene_sampler", None, trained
+    )
+    assert "--scene_pool /pool in place of --manifest" in train_cli._resume_remedy(
+        "scene_sampler", trained, None
+    )
+    assert "WORLD_SIZE=1" in train_cli._resume_remedy("world_size", 1, 2)
+    assert train_cli._resume_remedy("excluded_data_roots", ["/a", "/b"], []) == (
+        "pass --exclude_data_root /a --exclude_data_root /b and no other"
+    )
+    assert train_cli._resume_remedy("excluded_data_roots", [], ["/a"]) == (
+        "drop every --exclude_data_root"
+    )
+
+
+@pytest.mark.parametrize("key", sorted(train_cli._RESUME_SETTINGS_ABSENT_DEFAULTS))
+def test_a_changed_value_against_an_absent_key_names_its_own_remedy(tmp_path, key):
+    """A checkpoint from before a key resolves it to the one value it could
+    have had; another value is refused with that key's remedy -- not with the
+    loss-term story every such key used to get, which fit four of fifteen."""
+
+    implied = train_cli._RESUME_SETTINGS_ABSENT_DEFAULTS[key]
+    stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
+    del stored[key]
+    if key == "scene_sampler":
+        changed = {"scene_sampler": {"pool": "/pool", "index_hash": "a" * 64}}
+    elif key == "world_size":
+        changed = {"world_size": 2}
+    else:
+        value, _ = _NON_DEFAULT_SETTINGS[key]
+        changed = {key: value}
+
+    with pytest.raises(RuntimeError, match=f"predates '{key}'") as refused:
+        train_cli.check_resume_settings(stored, _loop_args(tmp_path, **changed))
+
+    message = str(refused.value)
+    assert "loss term" not in message
+    assert train_cli._resume_remedy(key, implied, changed[key]) in message
 
 
 def test_a_checkpoint_predating_the_newly_stored_settings_resumes_with_one_warning(tmp_path):
@@ -734,7 +965,7 @@ def test_a_checkpoint_predating_the_newly_stored_settings_resumes_with_one_warni
     (line,) = train_cli.check_resume_settings(stored, current)
     assert line.startswith("WARNING --resume checkpoint predates storing these settings")
     assert line.endswith(
-        "max_records=None, size=448, dataset_name='kubric-multiview-v3', "
+        "size=448, dataset_name='kubric-multiview-v3', "
         "min_shared_queries=64, huber_delta_m=0.1, base_weights='sha256:"
         + "b" * 64
         + "', grad_clip=1.0"
@@ -805,10 +1036,10 @@ def test_a_resume_checks_the_manifest_steps_against_the_step_it_stopped_at(tmp_p
     assert check([rows[0], {**rows[1], "dataset_seed": 99}, *rows[2:]], step=9) == []
     (line,) = check(grown, step=5)
     assert line == (
-        "WARNING --manifest has changed since the checkpoint was written "
-        "(5 -> 7 rows, 5 -> 7 planned steps), but its first 5 planned steps are "
-        "the run's, so every step it trained plans the same and it continues as "
-        "one uninterrupted replay of the current manifest"
+        "WARNING the manifest rows this run reads have changed since the "
+        "checkpoint was written (5 -> 7 rows, 5 -> 7 planned steps), but its "
+        "first 5 planned steps are the run's, so every step it trained plans the "
+        "same and it continues as one uninterrupted replay of the current manifest"
     )
     with pytest.raises(RuntimeError, match="stops at step 6, past the 5 steps"):
         check(grown, step=6)
@@ -824,7 +1055,7 @@ def test_a_resume_checks_the_manifest_steps_against_the_step_it_stopped_at(tmp_p
         (rows, {"budget": 8}),
         (grown, {"budget": 8}),
     ):
-        with pytest.raises(RuntimeError, match="first 5 planned steps differ from the 5"):
+        with pytest.raises(RuntimeError, match="planned steps do not start with the 5"):
             check(records, step=1, **plan_kwargs)
 
 
@@ -833,8 +1064,8 @@ def test_a_manifest_with_skipped_rows_resumes_by_its_planned_steps(tmp_path):
     stored identity's row and step counts differ, and the check must read the
     step count where it means steps. Seven rows plan five steps here: an
     append warns at step 5 and is refused at step 6, naming the stored row
-    count for the copy that resumes, and that copy -- the first seven rows of
-    the grown manifest -- resumes silently."""
+    count as the --max_records that resumes, and the first seven rows of the
+    grown manifest resume silently."""
 
     skipped = {"views": [1]}
     rows = [
@@ -861,9 +1092,108 @@ def test_a_manifest_with_skipped_rows_resumes_by_its_planned_steps(tmp_path):
 
     (line,) = check(grown, step=5, name="unwrapped")
     assert "(7 -> 8 rows, 5 -> 6 planned steps)" in line
-    with pytest.raises(RuntimeError, match="a copy of the first 7 rows"):
+    with pytest.raises(
+        RuntimeError, match="replay only the 7 rows the run planned from, with --max_records 7"
+    ):
         check(grown, step=6, name="wrapped")
     assert check(grown[:7], step=6, name="copy") == []
+
+
+def test_a_record_cap_is_named_only_where_it_decides_and_every_remedy_resumes(tmp_path):
+    """--max_records is compared only through the steps the kept rows plan.
+    A cap cuts a plan short only at its end, so it is named in the prefix
+    refusal only when it limits the rows read now and leaves fewer steps than
+    the run trained; a raised or dropped cap beside an edited row gets the
+    rows' own wording. Every rows-based refusal's remedy is the --max_records
+    of the rows the run planned from, and passing it resumes -- whatever cap
+    the run had, a stored cap that never limited the rows included. The
+    append warning states the counts and the cap change, claiming no cause."""
+
+    rows = [_record(step=i, seq_name=f"{i:04d}") for i in range(10)]
+    edited = [rows[0], {**rows[1], "frame_start": 2}, *rows[2:]]
+    variants = iter(range(1000))
+
+    def trained_on(kept, cap):
+        args = _manifest_args(tmp_path / f"trained{next(variants)}", rows[:kept], max_records=cap)
+        return train_cli._checkpoint_settings(args)
+
+    def check(stored, manifest, step, cap):
+        kept = manifest if cap is None else manifest[:cap]
+        args = _manifest_args(tmp_path / f"variant{next(variants)}", kept, max_records=cap)
+        return train_cli.check_resume_manifest(
+            stored, args, step=step, plans=_manifest_plans(kept)
+        )
+
+    def remedied(error):
+        (count,) = re.findall(
+            r"replay only the (\d+) rows the run planned from, with --max_records \1 or a "
+            r"copy of the manifest's first \1 rows",
+            str(error),
+        )
+        return int(count)
+
+    capped = trained_on(6, 6)
+    # A lowered cap that cuts the plan short is named, and its remedy resumes.
+    with pytest.raises(RuntimeError) as refused:
+        check(capped, rows, step=3, cap=4)
+    assert (
+        "--max_records 4 leaves 4 planned steps, fewer than the 6 the run's manifest planned"
+        in str(refused.value)
+    )
+    assert check(capped, rows, step=3, cap=remedied(refused.value)) == []
+    # A raised cap beside an edited row: the rows' wording, not the cap's.
+    with pytest.raises(RuntimeError, match="An edited, inserted, reordered or removed row") as refused:
+        check(capped, edited, step=3, cap=8)
+    assert "--max_records 8 leaves" not in str(refused.value)
+    # A manifest that lost rows plans fewer steps under a cap it does not
+    # reach: the rows cut the plan short, not the cap.
+    with pytest.raises(RuntimeError, match="An edited, inserted, reordered or removed row") as refused:
+        check(capped, rows[:4], step=3, cap=8)
+    assert "--max_records 8 leaves" not in str(refused.value)
+    # A cap that keeps every row the run planned from, beside a row that now
+    # plans nothing: the rows' wording -- restoring that cap could not help.
+    unplanned = [rows[0], rows[1], {**rows[2], "data_root": None}, *rows[3:]]
+    with pytest.raises(RuntimeError, match="An edited, inserted, reordered or removed row") as refused:
+        check(capped, unplanned, step=3, cap=6)
+    assert "--max_records 6 leaves" not in str(refused.value)
+    # Wrapped: the remedy is the run's rows whatever the caps, and it resumes --
+    # a stored cap of 10 that never limited six rows included.
+    for stored, cap in ((capped, 8), (capped, None), (trained_on(6, 10), None), (trained_on(6, None), 8)):
+        with pytest.raises(RuntimeError, match="the run wrapped") as refused:
+            check(stored, rows, step=9, cap=cap)
+        assert remedied(refused.value) == 6
+        assert check(stored, rows, step=9, cap=6) == []
+    # Not wrapped: a warning that states the counts and the cap change.
+    (line,) = check(capped, rows, step=5, cap=8)
+    assert line.startswith(
+        "WARNING the manifest rows this run reads have changed since the checkpoint "
+        "was written (6 -> 8 rows, 6 -> 8 planned steps; --max_records 6 -> 8), but "
+        "its first 6 planned steps are the run's"
+    )
+    (line,) = check(trained_on(6, 10), rows, step=5, cap=None)
+    assert "(6 -> 10 rows, 6 -> 10 planned steps; --max_records 10 -> None)" in line
+
+
+def test_a_changed_planning_flag_is_refused_by_name_before_the_manifest_check(
+    tmp_path,
+):
+    """A changed --observation_budget also changes every planned step, so the
+    manifest check would refuse it too -- as a changed stream with no flag
+    named. The settings check runs first and names the flag."""
+
+    rows = [_record(step=i, seq_name=f"{i:04d}") for i in range(4)]
+    stored = train_cli._checkpoint_settings(_manifest_args(tmp_path / "trained", rows))
+    args = _manifest_args(
+        tmp_path / "resumed", rows, {"budget": 8}, observation_budget=8
+    )
+    payload = {"step": 2, "settings": stored, "freeze_mode": "temporal_tracking"}
+
+    with pytest.raises(
+        RuntimeError, match="carries observation_budget=48 but this invocation has observation_budget=8"
+    ):
+        train_cli.check_resume_payload(
+            payload, args, plans=_manifest_plans(rows, budget=8)
+        )
 
 
 def test_a_resume_across_manifest_and_pool_mode_or_from_before_the_steps_were_stored(
@@ -943,7 +1273,9 @@ def test_a_resumed_run_checks_its_manifest_before_restoring_anything(
     assert "WARNING" not in capsys.readouterr().err
 
     resume(_toy_model(), checkpoint(4), "unwrapped")
-    assert "WARNING --manifest has changed since the checkpoint" in capsys.readouterr().err
+    assert "WARNING the manifest rows this run reads have changed since the checkpoint" in (
+        capsys.readouterr().err
+    )
 
 
 def _base_directory(path, *, weights=b"weights" * 1000, config='{"freeze": "none"}'):
@@ -980,6 +1312,14 @@ def test_the_base_weights_identity_hashes_what_the_load_reads(tmp_path, monkeypa
         _base_directory(tmp_path / "no_config", config=None),
     ):
         assert base_weights_identity(other) != identity
+    # Without a config the weights still decide: two bare bases a byte apart.
+    assert base_weights_identity(
+        _base_directory(tmp_path / "bare", config=None)
+    ) != base_weights_identity(
+        _base_directory(
+            tmp_path / "bare_byte", weights=b"weights" * 999 + b"weightS", config=None
+        )
+    )
 
     # The whole file, not its first read: a fine-tuned base differs from the
     # released one past the header, so two 17 MiB files apart only in their
@@ -1003,6 +1343,8 @@ def test_the_base_weights_identity_hashes_what_the_load_reads(tmp_path, monkeypa
     for error in (
         LocalEntryNotFoundError("offline, and the snapshot is not cached"),
         HFValidationError("Repo id must be in the form 'repo_name'"),
+        # A transport error is not an OSError under every client version.
+        RuntimeError("the Hub client's transport failed"),
     ):
 
         def unresolved(repo_id, *, allow_patterns, error=error):
@@ -1082,33 +1424,65 @@ def test_a_hub_repo_without_safetensors_is_hashed_over_its_pickled_weights(
         base_weights_identity(directory)
 
 
-def test_main_hashes_the_base_weights_before_loading_them():
+@pytest.mark.parametrize("owner", [True, False], ids=["rank0", "rank1"])
+def test_main_hashes_the_base_weights_before_loading_them(
+    tmp_path, monkeypatch, capsys, owner
+):
     """The hash is what _checkpoint_settings stores and run_summary.json
     records, and main() is the only place that sets it -- from the same
-    --checkpoint_dir the load reads, before that load. Inspected rather than
-    executed: past the hash, main() seeds the global RNGs and installs signal
-    handlers, which a test process must not keep. Its refusal is executed in
-    test_main_refuses_a_bad_training_path_before_the_model_loads."""
+    --checkpoint_dir the load reads, before that load. Executed up to the
+    load, which is stubbed to stop the run; the signal handlers are stubbed
+    and the seeding is undone afterwards. The line naming the hash is a
+    run-level line, so rank 0 prints it and no other rank does."""
 
-    main_def = next(
-        node
-        for node in ast.walk(ast.parse(Path(train_cli.__file__).read_text()))
-        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    import random
+
+    from test_manifest_plan import _write_manifest
+
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", [_record(step=0)])
+    base = _base_directory(tmp_path / "base")
+    hashed = []
+    identity = train_cli.base_weights_identity
+
+    def hash_base(checkpoint_dir):
+        hashed.append(checkpoint_dir)
+        return identity(checkpoint_dir)
+
+    loads = []
+
+    def load(checkpoint_dir, *args, **kwargs):
+        loads.append((checkpoint_dir, list(hashed)))
+        raise _ModelLoad
+
+    _stub_mvtracker(monkeypatch, scenes=["0000"])
+    monkeypatch.setattr(train_cli, "install_signal_handlers", lambda: None)
+    monkeypatch.setattr(train_cli, "is_main_process", lambda: owner)
+    monkeypatch.setattr(train_cli, "base_weights_identity", hash_base)
+    monkeypatch.setattr(train_cli.Arc, "from_pretrained", load)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--manifest", str(manifest),
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(tmp_path / "out"),
+        ],
     )
-    (assign,) = [
-        node
-        for node in ast.walk(main_def)
-        if isinstance(node, ast.Assign)
-        and [ast.unparse(target) for target in node.targets] == ["args.base_weights"]
-    ]
-    assert ast.unparse(assign.value) == "base_weights_identity(args.checkpoint_dir)"
-    (load,) = [
-        node
-        for node in ast.walk(main_def)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "Arc.from_pretrained"
-    ]
-    assert ast.unparse(load.args[0]) == "args.checkpoint_dir"
-    assert assign.lineno < load.lineno
+
+    states = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    try:
+        with pytest.raises(_ModelLoad):
+            train_cli.main()
+    finally:
+        random.setstate(states[0])
+        np.random.set_state(states[1])
+        torch.set_rng_state(states[2])
+
+    # Hashed once, from the path the load then read, before that load.
+    assert loads == [(str(base), [str(base)])]
+    printed = f"base_weights={identity(base)} ({base})"
+    assert (printed in capsys.readouterr().out) is owner
 
 
 # ------------------------------------------------- time-index embedding seed ---
@@ -1398,13 +1772,24 @@ def test_run_summary_json_keeps_its_keys_in_order(tmp_path):
         "unsupervisable_steps", "eligibility_totals", "realized_anchor_counts",
         "confidence_dropped_totals", "velocity_term_totals", "evaluations",
         "trainable_tensor_count", "trainable_parameter_count", "learning_rates",
-        "kubric_max_depth", "manifest", "checkpoint_dir", "base_weights", "dataset_name",
-        "size", "val_scenes_file", "val_data_root", "eval_every", "huber_delta_m",
+        "kubric_max_depth", "manifest", "manifest_records", "checkpoint_dir",
+        "base_weights", "dataset_name", "size", "min_shared_queries",
+        "val_scenes_file", "val_data_root", "eval_every", "huber_delta_m",
         "grad_clip", "num_steps", "warmup_steps", "seed", "freeze_mode", "precision",
         "gpu_name", "peak_gpu_memory_bytes",
         ("args.world_size > 1", ["collective_timeout_minutes", "replicas_identical", "replica_checks"]),
         "**_gate_verdicts",
     ]
+
+    # The identities are the values the checkpoint stores, not a path.
+    values = {
+        key.value: ast.unparse(value)
+        for key, value in zip(summary.keys, summary.values)
+        if key is not None
+    }
+    assert values["base_weights"] == "args.base_weights"
+    assert values["manifest_records"] == "args.manifest_records"
+    assert values["min_shared_queries"] == "args.min_shared_queries"
 
     gates = train_cli._gate_verdicts(
         {"interrupted_by": None, "completed_steps": 1, "target_steps": 1}
@@ -1696,7 +2081,8 @@ _NAN, _INF = float("nan"), float("inf")
         ({"eval_every": -500}, "--eval_every must be non-negative"),
         ({"save_every": -1000}, "--save_every must be non-negative"),
         *[({"seed": v}, "is outside [0, 2**32 - 1]") for v in (-1, 2**32)],
-        ({"size": 0}, "--size 0: size and patch_size must be positive"),
+        ({"size": 0}, "--size must be positive, got 0"),
+        ({"size": 256}, "--size 256 crops a square frame to 256 x 256"),
         ({"size": 518}, "--size 518: The square-image crop is not integral"),
         ({"size": 100}, "--size 100 crops a square frame to 100 x 100"),
         ({"size": 1}, "--size 1 crops a square frame to 0 x 0"),
@@ -1777,30 +2163,40 @@ def test_a_held_out_window_longer_than_the_loaders_clip_is_refused(tmp_path):
 
 
 def test_a_training_run_refuses_a_missing_resume_or_held_out_root_before_the_load(tmp_path):
-    """The trainer state is first read at the resume, after the model load; the
-    held-out root by the pool scan before it, where a missing directory would
-    end in the scan's own traceback. So main() checks both first. Not at parse
-    time: a --plan_only pass loads no model and reads neither."""
+    """The trainer state is first read by the resume check, the held-out root
+    by the pool scan, both before the model load, where a missing path would end
+    in a traceback. So main() checks both first -- the root only where it is
+    read: not when a benchmark replaces the list, and not at --eval_every 0.
+    Not at parse time: a --plan_only pass loads no model and reads neither."""
 
-    train_cli._check_training_paths(SimpleNamespace(resume=None, val_data_root=None))
+    def paths(resume=None, root=None, **held_out):
+        return SimpleNamespace(
+            resume=resume,
+            val_data_root=root,
+            **{
+                "val_scenes_file": "val.json" if root is not None else None,
+                "eval_benchmark_clips": None,
+                "eval_every": 500,
+                **held_out,
+            },
+        )
+
+    train_cli._check_training_paths(paths())
     (tmp_path / "train_state.pt").write_bytes(b"")
     (tmp_path / "val").mkdir()
     # Missing, or the wrong kind: the run directory for its train_state.pt,
     # a file for the directory the held-out scenes sit under.
     for resume in (tmp_path / "missing.pt", tmp_path / "val"):
         with pytest.raises(ValueError, match="is not a file"):
-            train_cli._check_training_paths(
-                SimpleNamespace(resume=str(resume), val_data_root=None)
-            )
+            train_cli._check_training_paths(paths(resume=str(resume)))
     for root in (tmp_path / "missing", tmp_path / "train_state.pt"):
         with pytest.raises(ValueError, match="is not a directory"):
-            train_cli._check_training_paths(
-                SimpleNamespace(resume=None, val_data_root=str(root))
-            )
+            train_cli._check_training_paths(paths(root=str(root)))
+        # Read by nothing: a benchmark replaces the list, or no eval runs.
+        train_cli._check_training_paths(paths(root=str(root), eval_benchmark_clips="/clips"))
+        train_cli._check_training_paths(paths(root=str(root), eval_every=0))
     train_cli._check_training_paths(
-        SimpleNamespace(
-            resume=str(tmp_path / "train_state.pt"), val_data_root=str(tmp_path / "val")
-        )
+        paths(resume=str(tmp_path / "train_state.pt"), root=str(tmp_path / "val"))
     )
 
     main_def = next(
@@ -1833,15 +2229,17 @@ def test_a_training_run_refuses_a_missing_resume_or_held_out_root_before_the_loa
         ("resume", "is not a file"),
         ("val_data_root", "is not a directory"),
         ("checkpoint_dir", "holds no model.safetensors"),
+        ("unreadable_weights", "Permission denied"),
     ],
 )
 def test_main_refuses_a_bad_training_path_before_the_model_loads(
     tmp_path, monkeypatch, capsys, case, message
 ):
     """Executed, not inspected: main() runs on CPU up to the model load, which
-    is stubbed to fail the test. A missing --resume, a missing --val_data_root
-    and a --checkpoint_dir without the weights file each end at the command line
-    with the parser's exit code, before any load."""
+    is stubbed to fail the test. A missing --resume, a missing --val_data_root,
+    a --checkpoint_dir without the weights file and one whose weights this user
+    cannot read each end at the command line with the parser's exit code,
+    before any load."""
 
     from test_manifest_plan import _write_manifest
 
@@ -1850,10 +2248,17 @@ def test_main_refuses_a_bad_training_path_before_the_model_loads(
     base.mkdir()
     if case != "checkpoint_dir":
         (base / "model.safetensors").write_bytes(b"weights")
+    if case == "unreadable_weights":
+        (base / "model.safetensors").chmod(0)
+    (tmp_path / "val.json").write_text(json.dumps(["0000"]))
     extra = {
         "resume": ["--resume", str(tmp_path / "missing.pt")],
-        "val_data_root": ["--val_data_root", str(tmp_path / "missing")],
+        "val_data_root": [
+            "--val_scenes_file", str(tmp_path / "val.json"),
+            "--val_data_root", str(tmp_path / "missing"),
+        ],
         "checkpoint_dir": [],
+        "unreadable_weights": [],
     }[case]
     monkeypatch.setattr(
         train_cli.Arc,
@@ -1879,10 +2284,25 @@ def test_main_refuses_a_bad_training_path_before_the_model_loads(
     assert message in capsys.readouterr().err
 
 
-def _stub_mvtracker(monkeypatch, scenes):
+# What MVTracker's loader raises building a pool it cannot read, for the stub
+# to raise over a root laid out to match: the int() error of an entry that is
+# not a scene number (a split root's kubric-multiview/, a stray directory) or of
+# a view folder it cannot number, a scene present both as a directory and as an
+# archive, and a damaged archive.
+_SPLIT_ROOT_ERROR = "invalid literal for int() with base 10: 'kubric-multiview'"
+_DUPLICATE_SCENE_ERROR = "Scene '0001' exists both as a directory and as an archive"
+_VIEW_NAME_ERROR = "invalid literal for int() with base 10: '3.bak'"
+# The held-out test's cases whose root the stub loader refuses.
+_LOADER_REFUSED = ("split_root", "stray_entry", "duplicate_scene", "view_name", "bad_zip")
+
+
+def _stub_mvtracker(monkeypatch, scenes, *, refused=None, view_counts=None):
     """MVTracker's Kubric loader as main() reaches it before the model load: a
     name parser that refuses by assert, as from_name does, and a pool holding
-    ``scenes``. Returns the data_root of every build, in order."""
+    ``scenes`` at ``view_counts`` (four views each by default), whose
+    constructor raises ``refused[root]`` (an exception) for each root in
+    ``refused``, the way MVTracker's does on a pool it cannot read. Returns the
+    data_root of every build, in order."""
 
     import types
 
@@ -1891,7 +2311,10 @@ def _stub_mvtracker(monkeypatch, scenes):
     class _Dataset:
         def __init__(self, **kwargs):
             builds.append(kwargs["data_root"])
+            if kwargs["data_root"] in (refused or {}):
+                raise refused[kwargs["data_root"]]
             self.seq_names = list(scenes)
+            self.seq_view_counts = list(view_counts or [4] * len(scenes))
 
         @staticmethod
         def from_name(name, dataset_root, just_return_kwargs=False):
@@ -1929,12 +2352,20 @@ class _ModelLoad(Exception):
         ("not_json", "cannot be read as JSON"),
         (
             "not_a_list",
-            "must hold a non-empty JSON list of scene names (strings), got {'0000': 1}",
+            "must hold a non-empty JSON list of non-empty scene-name strings, got "
+            "{'0000': 1}",
         ),
         ("numbers", "got [0, 1]"),
         ("empty", "got []"),
         ("repeated", "names ['0001'] more than once"),
+        ("missing", "val.json cannot be read as JSON"),
+        ("blank", "non-empty scene-name strings, got ['0000', '']"),
         ("absent", "scene(s) ['0009'] are not in the pool at"),
+        ("split_root", "scene name(s) ['kubric-multiview'] under"),
+        ("stray_entry", "scene name(s) ['lost+found'] under"),
+        ("duplicate_scene", "scene '0001' exists both as a directory and as an archive"),
+        ("view_name", "MVTracker's loader refused it: scene '0001' at"),
+        ("bad_zip", "MVTracker's loader refused it: scene '0001' at"),
         ("visual", "--eval_visual_scenes names ['0007'], which are not held-out scenes"),
     ],
 )
@@ -1958,18 +2389,51 @@ def test_main_refuses_a_bad_loader_or_held_out_flag_before_the_model_loads(
     (base / "model.safetensors").write_bytes(b"weights")
     val_root = tmp_path / "val"
     val_root.mkdir()
+    # What the root holds when the loader refuses it: a split root's
+    # kubric-multiview/, numbered scenes beside a stray directory, a scene both
+    # as a directory and an archive, a scene with a view folder that is not
+    # numbered, or a damaged archive -- each laid out on disk, as the
+    # refusal's own scan reads it.
+    entries = {
+        "split_root": ["kubric-multiview"],
+        "stray_entry": ["0000", "0001", "lost+found"],
+        "view_name": ["0000", "0001", "0001/view_0", "0001/view_3.bak"],
+    }.get(case, ["0000", "0001"])
+    for entry in entries:
+        (val_root / entry).mkdir()
+    if case == "duplicate_scene":
+        (val_root / "0001.zip").write_bytes(b"PK")
+    if case == "bad_zip":
+        (val_root / "0001").rmdir()
+        (val_root / "0001.zip").write_bytes(b"not a zip")
     val_scenes = tmp_path / "val.json"
-    val_scenes.write_text(
-        {
-            "not_json": '["0000",',
-            "not_a_list": json.dumps({"0000": 1}),
-            "numbers": json.dumps([0, 1]),
-            "empty": json.dumps([]),
-            "repeated": json.dumps(["0001", "0000", "0001"]),
-            "absent": json.dumps(["0000", "0009"]),
-        }.get(case, json.dumps(["0000", "0001"]))
+    if case != "missing":
+        val_scenes.write_text(
+            {
+                "not_json": '["0000",',
+                "not_a_list": json.dumps({"0000": 1}),
+                "numbers": json.dumps([0, 1]),
+                "empty": json.dumps([]),
+                "repeated": json.dumps(["0001", "0000", "0001"]),
+                "absent": json.dumps(["0000", "0009"]),
+                "blank": json.dumps(["0000", ""]),
+            }.get(case, json.dumps(["0000", "0001"]))
+        )
+    builds = _stub_mvtracker(
+        monkeypatch,
+        scenes=["0000", "0001"],
+        refused={
+            str(val_root): {
+                "split_root": ValueError(_SPLIT_ROOT_ERROR),
+                "stray_entry": ValueError("invalid literal for int() with base 10: 'lost+found'"),
+                "duplicate_scene": ValueError(_DUPLICATE_SCENE_ERROR),
+                "view_name": ValueError(_VIEW_NAME_ERROR),
+                "bad_zip": zipfile.BadZipFile("File is not a zip file"),
+            }[case]
+        }
+        if case in _LOADER_REFUSED
+        else None,
     )
-    builds = _stub_mvtracker(monkeypatch, scenes=["0000", "0001"])
 
     def load(*args, **kwargs):
         raise _ModelLoad
@@ -2001,14 +2465,283 @@ def test_main_refuses_a_bad_loader_or_held_out_flag_before_the_model_loads(
             with pytest.raises(SystemExit) as exit_info:
                 train_cli.main()
             assert exit_info.value.code == 2
-            assert message in capsys.readouterr().err
+            error = capsys.readouterr().err
+            assert message in error
+            # The root's listing names the entries it refuses; a refusal from
+            # inside a scene names the scene and what reading it raised. Every
+            # one names the flag and the root.
+            assert ("are not integers" in error) is (case in ("split_root", "stray_entry"))
+            if case in _LOADER_REFUSED:
+                assert f"--val_data_root {val_root}: " in error
+            if case == "view_name":
+                assert f"(ValueError: {_VIEW_NAME_ERROR})" in error
+            if case == "bad_zip":
+                assert "(BadZipFile: File is not a zip file)" in error
     finally:
         random.setstate(states[0])
         np.random.set_state(states[1])
         torch.set_rng_state(states[2])
 
-    scanned = case in ("accepted", "absent", "visual")
+    scanned = case in ("accepted", "absent", "visual", *_LOADER_REFUSED)
     assert builds == ([str(val_root)] if scanned else [])
+
+
+@pytest.mark.parametrize(
+    "stale", [False, True, "unreadable"], ids=["indexed", "repacked", "unreadable"]
+)
+def test_main_checks_the_pool_against_its_index_before_the_model_loads(
+    tmp_path, monkeypatch, capsys, stale
+):
+    """Executed in pool mode: the pool the loader lists against the index the
+    stream was drawn from, before the load. A scene re-packed with a view
+    fewer is refused naming it, and an archive damaged since, on which the
+    loader's scan dies with a BadZipFile, naming --scene_pool and the scene;
+    a pool its index describes reaches the load, scanned once for the steps
+    to reuse."""
+
+    import random
+
+    from arc.training.scene_sampler import build_pool_index, write_pool_index
+    from test_scene_sampler import write_pool
+
+    pool = write_pool(tmp_path / "pool", {"0001": 4, "0002": 4})
+    write_pool_index(pool, build_pool_index(pool)[0])
+    if stale == "unreadable":
+        # Damaged after it was indexed: the loader's scan dies inside it.
+        (pool / "0002.zip").write_bytes(b"not a zip")
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    builds = _stub_mvtracker(
+        monkeypatch,
+        scenes=["0001", "0002"],
+        view_counts=[4, 3] if stale is True else None,
+        refused={str(pool): zipfile.BadZipFile("File is not a zip file")}
+        if stale == "unreadable"
+        else None,
+    )
+
+    def load(*args, **kwargs):
+        raise _ModelLoad
+
+    monkeypatch.setattr(train_cli.Arc, "from_pretrained", load)
+    monkeypatch.setattr(train_cli, "install_signal_handlers", lambda: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--scene_pool", str(pool),
+            "--num_steps", "4", "--warmup_steps", "1",
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(tmp_path / "out"),
+        ],
+    )
+
+    states = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    try:
+        if stale:
+            with pytest.raises(SystemExit) as exit_info:
+                train_cli.main()
+            assert exit_info.value.code == 2
+            assert (
+                "0002: index 4 views, pool 3"
+                if stale is True
+                else f"--scene_pool {pool}: MVTracker's loader refused it: scene '0002' "
+                f"at {pool / '0002.zip'} cannot be read (BadZipFile: File is not a zip file)"
+            ) in capsys.readouterr().err
+        else:
+            with pytest.raises(_ModelLoad):
+                train_cli.main()
+    finally:
+        random.setstate(states[0])
+        np.random.set_state(states[1])
+        torch.set_rng_state(states[2])
+    assert builds == [str(pool)]
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["indexed", "clip_removed"])
+def test_main_checks_the_extra_pool_against_its_index_before_the_model_loads(
+    tmp_path, monkeypatch, capsys, stale
+):
+    """The clip pool's index by name, like the Kubric pool's by name and view
+    count: a clip removed since the index was built is refused, naming it and
+    the command that rebuilds the index; an index that still describes the
+    pool reaches the load."""
+
+    import random
+    import shlex
+    import shutil
+
+    from arc.training.scene_sampler import (
+        build_clip_pool_index,
+        build_pool_index,
+        write_pool_index,
+    )
+    from test_extra_pool import DEFAULT_WEIGHTS, _clip
+    from test_scene_sampler import write_pool
+
+    pool = write_pool(tmp_path / "pool", {"0001": 4, "0002": 4})
+    write_pool_index(pool, build_pool_index(pool)[0])
+    clips = tmp_path / "clips"
+    for name in ("a__0", "b__0"):
+        _clip(clips, name)
+    write_pool_index(clips, build_clip_pool_index(clips, weights=DEFAULT_WEIGHTS))
+    if stale:
+        shutil.rmtree(clips / "b__0")
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    _stub_mvtracker(monkeypatch, scenes=["0001", "0002"])
+
+    def load(*args, **kwargs):
+        raise _ModelLoad
+
+    monkeypatch.setattr(train_cli.Arc, "from_pretrained", load)
+    monkeypatch.setattr(train_cli, "install_signal_handlers", lambda: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--scene_pool", str(pool),
+            "--extra_pool", str(clips), "--extra_pool_weight", "0.5",
+            "--view_count_weights", "3:1.0",
+            "--num_steps", "4", "--warmup_steps", "1",
+            "--checkpoint_dir", str(base),
+            "--output_dir", str(tmp_path / "out"),
+        ],
+    )
+
+    states = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    try:
+        if stale:
+            with pytest.raises(SystemExit) as exit_info:
+                train_cli.main()
+            assert exit_info.value.code == 2
+            error = capsys.readouterr().err
+            assert f"the pool at {str(clips)!r} no longer matches its pool_index.json" in error
+            assert "b__0: in the index, not in the pool" in error
+            assert f"--extra_pool {shlex.quote(str(clips))} --build_pool_index" in error
+        else:
+            with pytest.raises(_ModelLoad):
+                train_cli.main()
+    finally:
+        random.setstate(states[0])
+        np.random.set_state(states[1])
+        torch.set_rng_state(states[2])
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("accepted", None),
+        ("stride", "carries stride=2 but this invocation has stride=3"),
+        ("preset", "trained under --freeze_mode temporal_tracking but this invocation"),
+        ("bare_patch", "is not a trainer checkpoint"),
+        ("empty", "cannot be read as a trainer checkpoint"),
+        ("text", "cannot be read as a trainer checkpoint"),
+        ("window", "is not a window boundary at --grad_accum 2"),
+        ("history", "history.jsonl:2: not a step record"),
+    ],
+)
+def test_main_refuses_a_resume_before_the_model_loads(
+    tmp_path, monkeypatch, capsys, case, message
+):
+    """Executed: every resume check that needs no model runs in main() before
+    the load, on a read that maps the optimizer state instead of loading it --
+    a changed setting, a changed preset, a file that is no trainer checkpoint,
+    a step inside an accumulation window -- so a refused resume costs seconds
+    and exits with the parser's code. A matching resume reaches the load."""
+
+    import random
+
+    from arc.training.checkpoint import base_weights_identity
+    from arc.training.manifest_plan import plan_identity, plan_manifest
+    from test_manifest_plan import _write_manifest
+
+    records = [_record(step=i, seq_name=f"{i:04d}") for i in range(4)]
+    manifest = _write_manifest(tmp_path / "manifest.jsonl", records)
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    common = [
+        "--manifest", str(manifest),
+        "--checkpoint_dir", str(base),
+        "--output_dir", str(tmp_path / "out"),
+        "--freeze_mode", "temporal_tracking",
+        "--num_steps", "8", "--warmup_steps", "1",
+    ]
+    parser = train_cli.build_arg_parser()
+    trained = parser.parse_args([*common, "--grad_accum", "2"])
+    train_cli._validate_args(trained)
+    trained.base_weights = base_weights_identity(base)
+    plans = plan_manifest(records, budget=48, stride=2).planned
+    trained.manifest_records = {"records": len(records), **plan_identity(plans)}
+    model = _toy_model()
+    checkpoint = train_cli._write_checkpoint(
+        model,
+        torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}]),
+        torch.amp.GradScaler("cuda", enabled=False),
+        [1e-3],
+        step=3 if case == "window" else 2,
+        output_dir=tmp_path / "saved",
+        args=trained,
+    )
+    if case == "bare_patch":
+        torch.save({"freeze_mode": "temporal_tracking", "state_dict": {}}, checkpoint)
+    elif case in ("empty", "text"):
+        checkpoint.write_bytes(b"" if case == "empty" else b"not a checkpoint\n")
+    elif case == "history":
+        # An accepted resume into a run whose history was edited mid-file.
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "history.jsonl").write_text(
+            '{"step": 0}\nnot a record\n{"step": 1}\n'
+        )
+    resumed = {
+        "stride": ["--grad_accum", "2", "--stride", "3"],
+        "preset": ["--grad_accum", "2"],
+    }.get(case, ["--grad_accum", "2"])
+    argv = [*common, *resumed, "--resume", str(checkpoint)]
+    if case == "preset":
+        argv[argv.index("temporal_tracking")] = "temporal_tracking_global_attention"
+    _stub_mvtracker(monkeypatch, scenes=["0000"])
+    monkeypatch.setattr(train_cli, "install_signal_handlers", lambda: None)
+    # Before the load main() reads the settings with the optimizer state
+    # mapped, never loaded.
+    monkeypatch.setattr(
+        train_cli,
+        "read_trainer_state",
+        lambda *args, **kwargs: pytest.fail("main() loaded the optimizer state"),
+    )
+
+    def load(*args, **kwargs):
+        if message is not None:
+            pytest.fail("the model loaded before the refusal")
+        raise _ModelLoad
+
+    monkeypatch.setattr(train_cli.Arc, "from_pretrained", load)
+    monkeypatch.setattr(sys, "argv", ["train_temporal_tracking.py", *argv])
+
+    states = (random.getstate(), np.random.get_state(), torch.get_rng_state())
+    try:
+        if message is None:
+            with pytest.raises(_ModelLoad):
+                train_cli.main()
+            # And released before the run starts: a run resuming in place
+            # replaces this file at its first save, and a mapping held for the
+            # segment would keep the old file allocated on disk.
+            if sys.platform.startswith("linux"):
+                assert str(checkpoint) not in Path("/proc/self/maps").read_text()
+        else:
+            with pytest.raises(SystemExit) as exit_info:
+                train_cli.main()
+            assert exit_info.value.code == 2
+            assert message in capsys.readouterr().err
+    finally:
+        random.setstate(states[0])
+        np.random.set_state(states[1])
+        torch.set_rng_state(states[2])
 
 
 def test_main_refuses_an_unparseable_dataset_name_without_a_held_out_set(
@@ -2023,11 +2756,18 @@ def test_main_refuses_an_unparseable_dataset_name_without_a_held_out_set(
     base = tmp_path / "base"
     base.mkdir()
     (base / "model.safetensors").write_bytes(b"weights")
+    import random
+
     _stub_mvtracker(monkeypatch, scenes=["0000"])
     monkeypatch.setattr(
         train_cli.Arc,
         "from_pretrained",
         lambda *args, **kwargs: pytest.fail("the model loaded before the refusal"),
+    )
+    monkeypatch.setattr(
+        train_cli,
+        "install_signal_handlers",
+        lambda: pytest.fail("signal handlers installed before the refusal"),
     )
     monkeypatch.setattr(
         sys,
@@ -2038,14 +2778,20 @@ def test_main_refuses_an_unparseable_dataset_name_without_a_held_out_set(
             "--checkpoint_dir", str(base),
             "--output_dir", str(tmp_path / "out"),
             "--dataset_name", "kubric-multiview-v3-nosie1cm",
+            "--seed", "7",
         ],
     )
+    states = (random.getstate(), np.random.get_state()[1].copy(), torch.get_rng_state())
 
     with pytest.raises(SystemExit) as exit_info:
         train_cli.main()
 
     assert exit_info.value.code == 2
     assert "Unparsed part of the dataset name: -nosie1cm" in capsys.readouterr().err
+    # Refused before the seeding: no generator was touched.
+    assert random.getstate() == states[0]
+    assert (np.random.get_state()[1] == states[1]).all()
+    assert torch.equal(torch.get_rng_state(), states[2])
 
 
 @pytest.mark.parametrize(
@@ -4989,6 +5735,93 @@ def test_a_zero_supervision_scene_raises_the_typed_skip_before_any_gpu_work(
     assert len(optimizer.state) == 0
 
 
+def test_a_degenerate_alignment_raises_the_typed_skip_before_any_backward(
+    monkeypatch,
+):
+    """A reconstruction the primary anchor's Sim(3) cannot be fitted to is a
+    property of that step's prediction: train_step raises the typed skip the
+    loop absorbs -- a subclass, so the loop's one handler takes it -- after the
+    forward and before any backward, so no gradient and no optimizer state
+    exist yet."""
+
+    import arc.training as training
+
+    scene = _step_scene(monkeypatch)
+    height, width = scene.views[0]["img"].shape[-2:]
+    model = _FakeArc(scene.num_observations, height, width)
+    optimizer = torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}])
+
+    def degenerate(raw, scene):
+        raise training.DegenerateAlignmentError("Degenerate Sim(3): only 2 valid point pairs")
+
+    monkeypatch.setattr(training, "fit_scene_sim3", degenerate)
+
+    with pytest.raises(train_cli.UnalignableSceneError, match="only 2 valid") as excinfo:
+        train_cli.train_step(
+            model=model,
+            scene=scene,
+            plan=plan_record(_record(seq_name="0000"), budget=48, stride=2),
+            optimizer=optimizer,
+            scaler=torch.amp.GradScaler("cuda", enabled=False),
+            precision="32",
+            huber_delta_m=0.05,
+            grad_clip=1.0,
+            confidence_weight=0.0,
+            confidence_alpha=None,
+            sync_weight=0.0,
+            velocity_weight=0.0,
+            point_weight=0.0,
+            learning_rates=[1e-3],
+            step=0,
+            accum_steps=1,
+            window_start=True,
+            window_end=True,
+        )
+    error = excinfo.value
+    assert isinstance(error, train_cli.UnsupervisableSceneError)
+    assert error.reason == "degenerate_alignment"
+    assert error.scene == "0000"
+    assert error.eligibility["eligible_query_count"] > 0
+    assert all(parameter.grad is None for parameter in model.parameters())
+    assert len(optimizer.state) == 0
+
+
+def test_a_degenerate_step_is_skipped_and_recorded_with_its_reason(tmp_path):
+    """The loop records the subclass's reason and trains on: the step counts
+    as attempted and joins the same bound as an unanchored one."""
+
+    train_cli._STOP_REQUESTED.clear()
+    recorded: list[_Recorded] = []
+    base = _recording_step(recorded)
+
+    def step_fn(**kwargs):
+        if kwargs["step"] == 1:
+            raise train_cli.UnalignableSceneError(
+                "The step's reconstruction cannot be aligned to the scene",
+                scene=kwargs["plan"].seq_name,
+                eligibility=dict(_NO_SUPERVISION_SPLIT),
+            )
+        return base(**kwargs)
+
+    model = _toy_model()
+    result = train_cli.run_training(
+        model=model,
+        optimizer=torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}]),
+        scaler=torch.amp.GradScaler("cuda", enabled=False),
+        plans=_plans(3),
+        args=_loop_args(tmp_path, num_steps=3),
+        scene_provider=lambda plan: SimpleNamespace(name=plan.seq_name),
+        step_fn=step_fn,
+        output_dir=tmp_path,
+    )
+
+    assert [record["reason"] for record in result["unsupervisable_steps"]] == [
+        "degenerate_alignment"
+    ]
+    assert [record["step"] for record in result["unsupervisable_steps"]] == [1]
+    assert [entry.step for entry in recorded] == [0, 2]
+
+
 _NO_SUPERVISION_SPLIT = {
     "total_query_count": 3,
     "eligible_query_count": 0,
@@ -5024,14 +5857,26 @@ def test_too_many_unsupervisable_steps_abort_the_run(tmp_path):
     them loaded.
     """
 
-    train_cli.check_unsupervisable_rate(49, attempted=49, max_fraction=0.02)
-    train_cli.check_unsupervisable_rate(1, attempted=50, max_fraction=0.02)
-    train_cli.check_unsupervisable_rate(0, attempted=1000, max_fraction=0.0)
+    unanchored = train_cli.UnsupervisableSceneError.reason
+    unaligned = train_cli.UnalignableSceneError.reason
+    check = train_cli.check_unsupervisable_rate
+    check(Counter({unanchored: 49}), attempted=49, max_fraction=0.02)
+    check(Counter({unanchored: 1}), attempted=50, max_fraction=0.02)
+    check(Counter(), attempted=1000, max_fraction=0.0)
     with pytest.raises(
         RuntimeError,
         match=r"2 of 50 steps .*4\.0% > --max_unsupervisable_fraction 2\.0%",
-    ):
-        train_cli.check_unsupervisable_rate(2, attempted=50, max_fraction=0.02)
+    ) as excinfo:
+        check(Counter({unanchored: 2}), attempted=50, max_fraction=0.02)
+    assert "2 no_supervised_sample, an anchor spec" in str(excinfo.value)
+    assert "degenerate_alignment" not in str(excinfo.value)
+    # The split and one remedy per cause present: both reasons count together.
+    with pytest.raises(RuntimeError, match="3 of 50 steps") as excinfo:
+        check(Counter({unaligned: 2, unanchored: 1}), attempted=50, max_fraction=0.02)
+    assert "2 degenerate_alignment, a reconstruction the Sim(3) cannot" in str(
+        excinfo.value
+    )
+    assert "1 no_supervised_sample, an anchor spec" in str(excinfo.value)
 
     train_cli._STOP_REQUESTED.clear()
     model = _toy_model()
@@ -6281,6 +7126,21 @@ def test_an_anchor_the_val_window_cannot_seat_is_refused_at_parse_time(tmp_path)
         train_cli._validate_args(args)
 
 
+def test_a_held_out_window_wider_than_the_budget_is_refused_by_flag(tmp_path):
+    """Four cameras under a budget of two seat no time: refused naming both
+    flags, where select_times would have said 'no frames fit' and named
+    neither. Exactly as many cameras as the budget seat one time."""
+
+    held_out = dict(val_scenes_file="val.json", val_data_root="/held", min_views=1)
+    with pytest.raises(
+        ValueError, match="--val_cameras lists 4 cameras, more than --observation_budget 2"
+    ):
+        train_cli._validate_args(_validator_args(tmp_path, observation_budget=2, **held_out))
+    train_cli._validate_args(
+        _validator_args(tmp_path, observation_budget=4, val_cameras=[0, 1, 2, 3], **held_out)
+    )
+
+
 def test_the_val_window_is_clamped_by_the_held_out_clip_length(tmp_path):
     """The traceback: budget 60 over 4 cameras asked for 15 times at stride 2,
     frames 0..28, and build_scene refused frame 24 against a 24-frame clip --
@@ -7219,6 +8079,75 @@ def test_a_resume_rewrites_the_history_from_its_restart_step(tmp_path):
     assert [record["step"] for record in _history(tmp_path)] == [0, 1]
 
 
+def test_the_history_read_is_the_same_before_the_load_and_at_the_open(tmp_path):
+    """main() reads history.jsonl with kept_history_lines before the model
+    load, and open_step_history keeps exactly what it said: the rows before a
+    resume's start, every row from step 0, a torn last line dropped. Text that
+    is not UTF-8 is refused naming the file, like a line edited mid-file."""
+
+    path = tmp_path / "history.jsonl"
+    rows = [json.dumps({"step": step, "loss": 1.0}) for step in range(4)]
+    for start, tail in ((2, []), (0, []), (2, ['{"step": 4, "lo'])):
+        path.write_text("\n".join([*rows, *tail]) + "\n")
+        kept, torn = train_cli.kept_history_lines(path, start_step=start)
+        assert kept == (rows[:2] if start else rows)
+        assert torn == (5 if tail else None)
+        train_cli.open_step_history(tmp_path, start_step=start)
+        assert path.read_text().splitlines() == kept
+    assert train_cli.kept_history_lines(tmp_path / "absent.jsonl", start_step=3) == ([], None)
+
+    path.write_bytes(rows[0].encode() + b"\n\xff\xfe\n" + rows[1].encode() + b"\n")
+    with pytest.raises(ValueError, match=r"history\.jsonl is not UTF-8 text"):
+        train_cli.kept_history_lines(path, start_step=2)
+
+    # A step that is not an integer is no record at any start step: refused
+    # mid-file at step 0 as at a resume, not kept at one and refused at the
+    # other.
+    path.write_text("\n".join([rows[0], '{"step": "1"}', rows[2]]) + "\n")
+    for start in (0, 2):
+        with pytest.raises(ValueError, match=r"history\.jsonl:2: not a step record \(step '1'"):
+            train_cli.kept_history_lines(path, start_step=start)
+
+    # A whole last record that lost only its newline is rewritten at step 0
+    # too, so the next append starts a line of its own.
+    path.write_text("\n".join(rows))
+    opened = train_cli.open_step_history(tmp_path, start_step=0)
+    with opened.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"step": 4, "loss": 1.0}) + "\n")
+    assert [record["step"] for record in _history(tmp_path)] == [0, 1, 2, 3, 4]
+
+
+def test_a_torn_last_history_line_is_dropped_and_a_torn_middle_refused(
+    tmp_path, capsys
+):
+    """Appends are not fsynced, so a crash can tear the last line. A resume
+    used to die on it, at every requeue, until someone edited the file; a
+    fresh run appended onto it and buried the tear mid-file. Now the last
+    line, if torn, is dropped with a warning at any start step, so the next
+    append starts clean; an unreadable line anywhere else is refused by line."""
+
+    def write(*tail):
+        rows = [json.dumps({"step": step, "loss": 1.0}) for step in range(3)]
+        (tmp_path / "history.jsonl").write_text("\n".join([*rows, *tail]))
+
+    write('{"step": 3, "lo')
+    train_cli.open_step_history(tmp_path, start_step=2)
+    assert [record["step"] for record in _history(tmp_path)] == [0, 1]
+    assert "history.jsonl:4 is not a step record" in capsys.readouterr().err
+
+    write('{"step": 3, "lo')
+    path = train_cli.open_step_history(tmp_path, start_step=0)
+    assert [record["step"] for record in _history(tmp_path)] == [0, 1, 2]
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"step": 3, "loss": 1.0}) + "\n")
+    assert [record["step"] for record in _history(tmp_path)] == [0, 1, 2, 3]
+
+    rows = [json.dumps({"step": step}) for step in range(3)]
+    (tmp_path / "history.jsonl").write_text("\n".join([rows[0], "[1]", rows[2]]) + "\n")
+    with pytest.raises(ValueError, match=r"history\.jsonl:2: not a step record"):
+        train_cli.open_step_history(tmp_path, start_step=1)
+
+
 # --------------------------------------------------------- velocity tally ---
 def test_the_plan_reports_how_many_steps_can_exercise_the_velocity_term(
     tmp_path, monkeypatch, capsys
@@ -7510,11 +8439,14 @@ def test_a_resume_refused_before_its_first_step_prints_no_warning(
     """A warning line says this invocation's values are stored from this
     segment on, so none may precede a refusal: run_training prints them just
     before the first step, after every check that could still refuse. From a
-    checkpoint that predates the stored knee, a resume refused inside the
-    resume block (a step inside an accumulation window) and one refused after
-    it (a held-out set no scene of which can be supervised) leave stderr
-    without a warning; on a window boundary the same kind of checkpoint
-    resumes and prints its line."""
+    checkpoint that predates the stored knee, resumed at a changed learning
+    rate so the base-rate warning is due too, a resume refused inside the
+    resume block (a step inside an accumulation window), one refused after it
+    (a held-out set no scene of which can be supervised) and one refused at
+    the visual scenes (a named scene no anchor supervises), and one refused
+    at the history file (a line edited before its last) leave stderr without
+    a warning; on a window boundary the same kind of checkpoint resumes and
+    prints both lines."""
 
     train_cli._STOP_REQUESTED.clear()
 
@@ -7538,7 +8470,7 @@ def test_a_resume_refused_before_its_first_step_prints_no_warning(
         model = _toy_model()
         return train_cli.run_training(
             model=model,
-            optimizer=torch.optim.AdamW([{"params": list(model.parameters()), "lr": 1e-3}]),
+            optimizer=torch.optim.AdamW([{"params": list(model.parameters()), "lr": 2e-3}]),
             scaler=torch.amp.GradScaler("cuda", enabled=False),
             plans=_plans(4),
             args=_loop_args(tmp_path, resume=path, **flags),
@@ -7567,8 +8499,35 @@ def test_a_resume_refused_before_its_first_step_prints_no_warning(
         )
     assert "WARNING" not in capsys.readouterr().err
 
+    good = _cpu_eval_scene(monkeypatch)
+    visual = {"num_steps": 4, "eval_every": 2, "eval_visual_scenes": ["bad"]}
+    with pytest.raises(ValueError, match="which no anchor can"):
+        resume(
+            checkpoint(2, **visual),
+            held_out=train_cli.HeldOut(
+                plans=[
+                    plan_record(_record(seq_name=name), budget=48, stride=2)
+                    for name in ("good", "bad")
+                ],
+                scene_provider=lambda plan: bad if plan.seq_name == "bad" else good,
+                benchmark=None,
+            ),
+            **visual,
+        )
+    assert "WARNING" not in capsys.readouterr().err
+
+    history = tmp_path / "out" / "history.jsonl"
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text('{"step": 0}\nnot a record\n{"step": 1}\n')
+    with pytest.raises(ValueError, match="history.jsonl:2: not a step record"):
+        resume(checkpoint(2, num_steps=4), num_steps=4)
+    assert "WARNING" not in capsys.readouterr().err
+    history.unlink()
+
     resume(checkpoint(2, num_steps=4), num_steps=4)
-    assert "predates storing these settings" in capsys.readouterr().err
+    printed = capsys.readouterr().err
+    assert "predates storing these settings" in printed
+    assert "WARNING --resume carries base rates [0.001]" in printed
 
 
 def test_a_resume_on_a_window_boundary_continues(tmp_path):

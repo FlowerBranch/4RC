@@ -151,7 +151,42 @@ def save_atomically(payload: dict, path: str | Path) -> Path:
 def read_trainer_state(path: str | Path) -> dict:
     """Load a payload written by :func:`save_atomically`, checking its version."""
 
-    payload = torch.load(path, map_location="cpu", weights_only=True)
+    return _checked_trainer_state(_load_trainer_payload(path), path)
+
+
+def read_trainer_settings(path: str | Path) -> dict:
+    """The same payload with its tensors memory-mapped rather than read.
+
+    What a check before the model load needs -- the step and the stored
+    settings, plain Python values -- without paying for the optimizer state,
+    several GB at production. Every write is torch.save's zip format, which
+    mmap needs. Same version check as :func:`read_trainer_state`.
+    """
+
+    return _checked_trainer_state(_load_trainer_payload(path, mmap=True), path)
+
+
+def _load_trainer_payload(path: str | Path, **kwargs):
+    """torch.load's read, or a ValueError naming the file it cannot read.
+
+    A pure read, so whatever torch raises means the file cannot be read as a
+    checkpoint: a missing or unreadable file, an empty or truncated one, a
+    non-zip file or a corrupted record (OSError, EOFError, RuntimeError,
+    UnpicklingError, KeyError, IndexError, TypeError, AssertionError and
+    struct.error among them). None names the file or what it was read as, and
+    under mmap a text file gets advice to re-save it with the zip format.
+    """
+
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True, **kwargs)
+    except Exception as error:
+        raise ValueError(
+            f"{path} cannot be read as a trainer checkpoint: "
+            f"{type(error).__name__}: {error}"
+        ) from error
+
+
+def _checked_trainer_state(payload, path: str | Path) -> dict:
     if not isinstance(payload, dict) or "trainer_state_version" not in payload:
         raise RuntimeError(
             f"{path} is not a trainer checkpoint; it carries no "

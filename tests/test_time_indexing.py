@@ -2014,7 +2014,7 @@ def test_a_geometry_arm_patch_records_its_flags_and_loads_back(tmp_path):
             )
 
         blind = _TinyHubArc(freeze="temporal_tracking")
-        with pytest.raises(RuntimeError, match="unexpected keys"):
+        with pytest.raises(ValueError, match="unexpected keys"):
             load_temporal_tracking_checkpoint(blind, patch)
 
 
@@ -2035,9 +2035,9 @@ def test_patches_predating_the_freeze_mode_field_are_rejected(tmp_path):
     path = tmp_path / "legacy_patch.pt"
     torch.save(payload, path)
 
-    with pytest.raises(RuntimeError, match="train a new one"):
+    with pytest.raises(ValueError, match="train a new one"):
         read_temporal_patch_metadata(path)
-    with pytest.raises(RuntimeError, match="train a new one"):
+    with pytest.raises(ValueError, match="train a new one"):
         load_temporal_tracking_checkpoint(
             _TinyHubArc(freeze="temporal_tracking"), path
         )
@@ -2202,7 +2202,7 @@ def test_a_consistent_refine_patch_records_its_arm_and_loads_back(tmp_path):
     )
 
     blind = _TinyHubArc(freeze="temporal_tracking")
-    with pytest.raises(RuntimeError, match="unexpected keys"):
+    with pytest.raises(ValueError, match="unexpected keys"):
         load_temporal_tracking_checkpoint(blind, patch)
 
 
@@ -2227,7 +2227,7 @@ def test_a_malformed_refine_count_is_refused(tmp_path, value, match):
     path = tmp_path / "bad_count.pt"
     torch.save(payload, path)
 
-    with pytest.raises(RuntimeError, match=match):
+    with pytest.raises(ValueError, match=match):
         read_temporal_patch_metadata(path)
 
 

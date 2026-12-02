@@ -125,7 +125,9 @@ from arc.training.sample_manifest import MANIFEST_VERSION, read_manifest
 from arc.training.scene_sampler import (
     DEFAULT_VIEW_COUNT_WEIGHTS,
     EXTRA_POOL,
+    KUBRIC_POOL,
     LOADER_CLIP_FRAMES,
+    SAMPLER_IDENTITY_SOURCES,
     SCENE_POOL,
     ExtraPool,
     ScenePoolError,
@@ -143,6 +145,7 @@ from arc.training.scene_sampler import (
     shard_plans,
     write_pool_index,
 )
+from arc.training.scene_archive import scene_view_count
 from arc.training.scene_provider import (
     SceneProviderError,
     resolve_anchor_slots,
@@ -155,10 +158,12 @@ from arc.training.schedule import (
 from arc.training.sparse_tracking import (
     ELIGIBILITY_REJECTION_STAGES,
     QUERY_ANCHOR_SOURCES,
+    DegenerateAlignmentError,
 )
 from arc.training.trainer_state import (
     build_trainer_state,
     capture_rng_state,
+    read_trainer_settings,
     read_trainer_state,
     restore_rng_state,
     save_atomically,
@@ -344,7 +349,7 @@ def scene_skip_cause(error: Exception) -> str:
 class UnsupervisableSceneError(RuntimeError):
     """A scene that LOADED but that no seated anchor can supervise in its window.
 
-    Raised by ``train_step`` before any GPU work and absorbed by
+    Raised by ``train_step`` before any backward and absorbed by
     ``run_training``'s skip policy under its own bound,
     ``--max_unsupervisable_fraction``. Deliberately not a SceneProviderError:
     that one means the scene did not load (a data-root fault, tallied by cause,
@@ -352,12 +357,30 @@ class UnsupervisableSceneError(RuntimeError):
     -- a different tally, a different remedy, a fraction bound only. And no
     longer a bare RuntimeError: the plan is deterministic, so a resume landed on
     the same step and died again, and one such step cost the whole run.
+    ``reason`` is what the step's skip record names, one per subclass.
     """
+
+    reason = "no_supervised_sample"
 
     def __init__(self, message: str, *, scene: str, eligibility: dict):
         super().__init__(message)
         self.scene = scene
         self.eligibility = eligibility
+
+
+class UnalignableSceneError(UnsupervisableSceneError):
+    """A scene whose reconstruction the primary anchor's Sim(3) cannot be fitted to.
+
+    Raised by ``train_step`` when fit_scene_sim3 refuses the step's own
+    prediction (DegenerateAlignmentError: too few usable point pairs, collinear
+    ones, no finite depth confidence) -- after the forward, before any
+    backward, so no gradient has accumulated and nothing needs undoing. Skipped
+    and counted like its parent, under the same bound, for the same reason: the
+    plan is deterministic, so a fatal raise would end every resume at the same
+    step.
+    """
+
+    reason = "degenerate_alignment"
 
 
 def check_scene_skip_rate(
@@ -413,7 +436,7 @@ def check_scene_skip_rate(
 
 
 def check_unsupervisable_rate(
-    skipped: int,
+    reasons: Counter,
     *,
     attempted: int,
     max_fraction: float,
@@ -421,6 +444,9 @@ def check_unsupervisable_rate(
     pool: str | None = None,
 ) -> None:
     """Abort when too many attempted steps loaded a scene nothing could supervise.
+
+    ``reasons`` counts the skipped steps by their UnsupervisableSceneError
+    reason, so the abort names the split and the remedy of each cause present.
 
     The training-time twin of the plan-time ``--max_unreplayable_fraction`` and
     of :func:`check_scene_skip_rate`'s fraction rule, with the same floor: below
@@ -433,19 +459,33 @@ def check_unsupervisable_rate(
     pool's of a mixed run, as for :func:`check_scene_skip_rate`.
     """
 
+    skipped = sum(reasons.values())
     if attempted < min_attempts or not skipped:
         return
     fraction = skipped / attempted
     if fraction <= max_fraction:
         return
     where = "" if pool is None else f"{pool}: "
+    remedies = {
+        UnsupervisableSceneError.reason: (
+            "an anchor spec that does not fit the stream: anchoring at another "
+            "time reaches queries that do not start at the window's first frame; "
+            "anchoring in another camera reaches queries occluded in the first"
+        ),
+        UnalignableSceneError.reason: (
+            "a reconstruction the Sim(3) cannot be fitted to on that many scenes: "
+            "a broken model or broken ground-truth depth"
+        ),
+    }
+    causes = "; ".join(
+        f"{count} {reason}, {remedies[reason]}"
+        for reason, count in sorted(reasons.items())
+        if count
+    )
     raise RuntimeError(
-        f"{where}{skipped} of {attempted} steps loaded a scene no anchor could supervise "
-        f"({fraction:.1%} > --max_unsupervisable_fraction {max_fraction:.1%}). "
-        "This is an anchor spec that does not fit the stream, not a few bad "
-        "scenes: anchoring at another time reaches queries that do not start at "
-        "the window's first frame; anchoring in another camera reaches queries "
-        "occluded in the first"
+        f"{where}{skipped} of {attempted} steps loaded a scene they could not "
+        f"supervise ({fraction:.1%} > --max_unsupervisable_fraction "
+        f"{max_fraction:.1%}). This is not a few bad scenes: {causes}"
     )
 
 
@@ -975,7 +1015,14 @@ def train_step(
         # geometry one the reconstruction runs under no_grad, and the leaves
         # hold the taps' own storage, so it reads the same values either way.
         recon = model.reconstruct(cut_feats, images)
-        alignment, alignment_report = fit_scene_sim3(recon, scene)
+        try:
+            alignment, alignment_report = fit_scene_sim3(recon, scene)
+        except DegenerateAlignmentError as error:
+            raise UnalignableSceneError(
+                f"The step's reconstruction cannot be aligned to the scene: {error}",
+                scene=plan.seq_name,
+                eligibility=compact_eligibility(eligibility),
+            ) from error
         # Gathered ONCE from the scene-level correspondences; each anchor's
         # slice stays aligned with its rebased set via the row mask. A rebased
         # set must never reach gather_query_anchor_points itself — its
@@ -1379,14 +1426,15 @@ def evaluate_held_out(
     carry ``conf`` with no ``occ`` at all. Required rather than defaulted: a caller
     that forgot it would silently produce that unthresholded form.
 
-    A held-out scene whose anchor set reaches nothing is **skipped and recorded**,
-    never fatal. ``train_step`` skips and records the same condition, but under a
-    rate bound (``--max_unsupervisable_fraction``); the eval needs none, because
-    the held-out set is fixed and the preflight already refuses one that is
-    wholly unsupervisable. One unsupervisable held-out scene must not end a 4-5
-    segment run, and the skip is reported in ``skipped_scenes`` with the split
-    that says why, so a later reader can tell a scene that was skipped from one
-    that scored zero.
+    A held-out scene whose anchor set reaches nothing, or whose reconstruction
+    the Sim(3) cannot be fitted to (DegenerateAlignmentError), is **skipped and
+    recorded**, never fatal. ``train_step`` skips and records the same
+    conditions, but under a rate bound (``--max_unsupervisable_fraction``); the
+    eval needs none, because the held-out set is fixed and the preflight
+    already refuses one no anchor reaches at all. One such held-out scene must
+    not end a 4-5 segment run, and the skip is reported in ``skipped_scenes``
+    with its reason and the split that says why, so a later reader can tell a
+    scene that was skipped from one that scored zero.
 
     ``query_anchor_source`` is the query anchor the RUN trained against (see
     :func:`gather_query_anchor_points`), recorded in the metrics and the visual
@@ -1483,8 +1531,9 @@ def evaluate_held_out(
     holds one row per dataset query in the dataset's order: the scored row
     where an anchor admitted the query, and otherwise the fallback row of
     :func:`_benchmark_columns`, its query point held still at confidence 0
-    (predicted occluded throughout). A scene no seated anchor reaches is
-    skipped as above but still writes such a bundle, every row the fallback.
+    (predicted occluded throughout). A scene no seated anchor reaches, or one
+    whose alignment is degenerate, is skipped as above but still writes such a
+    bundle, every row the fallback.
     Each scene's admitted and unanchored queries by start time, and the
     unanchored ones' rejection split, go to ``eval_benchmark``'s
     ``per_scene``.
@@ -1543,6 +1592,50 @@ def evaluate_held_out(
     benchmark_scenes: list[dict] = []
     reports_scenes = eval_query_anchors is not None or benchmark is not None
 
+    def skip_scene(plan, scene, eligibility, *, reason, detail, rejected, started):
+        """Record a held-out scene nothing was scored on, and carry on.
+
+        ``rejected`` is every query's furthest stage, so a benchmark's admitted
+        (none) and unanchored still sum to its query count; a benchmark scene
+        still writes its bundle, every row the fallback.
+        """
+
+        skipped.append(
+            {
+                "scene": plan.seq_name,
+                "reason": reason,
+                "eligibility": compact_eligibility(eligibility),
+            }
+        )
+        print(f"eval step={step} scene={plan.seq_name} skipped: {detail}")
+        if benchmark is not None:
+            unscored = torch.zeros(0, dtype=torch.long)
+            if emit_predictions:
+                write_scene_predictions(
+                    directory / "pred" / f"{plan.seq_name}.npz",
+                    build_prediction_arrays(
+                        **_benchmark_columns(scene, None, unscored),
+                        confidence_alpha=confidence_alpha,
+                    ),
+                )
+            benchmark_scenes.append(
+                _benchmark_scene_counts(scene, plan, unscored, rejected, skipped=True)
+            )
+        if reports_scenes:
+            print(
+                _scene_report_line(
+                    step=step,
+                    scene=scene,
+                    plan=plan,
+                    extra_seated=len(eval_slots),
+                    extra_run=0,
+                    seated_rows=0,
+                    extra_rows=0,
+                    benchmark=benchmark is not None,
+                    seconds=time.perf_counter() - started,
+                )
+            )
+
     try:
         model.eval()
         for plan in plans:
@@ -1557,55 +1650,20 @@ def evaluate_held_out(
                 # the reason. The narrow condition is deliberate; a broad
                 # `except ValueError` around the scene would also swallow the
                 # shape and wiring errors below, which must stay fatal.
-                skipped.append(
-                    {
-                        "scene": plan.seq_name,
-                        "reason": "no_eligible_correspondences",
-                        "eligibility": compact_eligibility(eligibility),
-                    }
+                skip_scene(
+                    plan,
+                    scene,
+                    eligibility,
+                    reason="no_eligible_correspondences",
+                    detail=(
+                        "no anchor reaches an eligible query. The eligibility "
+                        "split says why: of "
+                        f"{eligibility['total_query_count']} queries, rejected="
+                        f"{eligibility['rejected']}"
+                    ),
+                    rejected=eligibility["rejected"],
+                    started=started,
                 )
-                print(
-                    f"eval step={step} scene={plan.seq_name} skipped: no anchor "
-                    "reaches an eligible query. The eligibility split says why: "
-                    f"of {eligibility['total_query_count']} queries, rejected="
-                    f"{eligibility['rejected']}"
-                )
-                if benchmark is not None:
-                    # Every benchmark query is written, so a skipped scene still
-                    # writes its bundle, every row the fallback.
-                    if emit_predictions:
-                        write_scene_predictions(
-                            directory / "pred" / f"{plan.seq_name}.npz",
-                            build_prediction_arrays(
-                                **_benchmark_columns(
-                                    scene, None, correspondences.trajectory_indices
-                                ),
-                                confidence_alpha=confidence_alpha,
-                            ),
-                        )
-                    benchmark_scenes.append(
-                        _benchmark_scene_counts(
-                            scene,
-                            plan,
-                            correspondences.trajectory_indices,
-                            eligibility["rejected"],
-                            skipped=True,
-                        )
-                    )
-                if reports_scenes:
-                    print(
-                        _scene_report_line(
-                            step=step,
-                            scene=scene,
-                            plan=plan,
-                            extra_seated=len(eval_slots),
-                            extra_run=0,
-                            seated_rows=0,
-                            extra_rows=0,
-                            benchmark=benchmark is not None,
-                            seconds=time.perf_counter() - started,
-                        )
-                    )
                 del scene
                 continue
             # Conditional so the flag-off call stays verbatim: injected models
@@ -1620,7 +1678,34 @@ def evaluate_held_out(
                 forward_kwargs["refine_iters"] = refine_iters
             with torch.no_grad(), autocast_context(precision):
                 raw = model(scene.views, force_no_output_conversion=True, **forward_kwargs)
-                alignment, alignment_report = fit_scene_sim3(raw, scene)
+                try:
+                    alignment, alignment_report = fit_scene_sim3(raw, scene)
+                except DegenerateAlignmentError as error:
+                    # The model's own prediction, not the wiring: skipped and
+                    # recorded like a scene no anchor reaches, so one degenerate
+                    # held-out scene cannot end the run at every eval boundary
+                    # (and every resume). Its eligible queries were never
+                    # scored, so they count as rejected at this stage.
+                    # Rebound rather than deleted: released before the next
+                    # scene loads, as below.
+                    raw = None
+                    skip_scene(
+                        plan,
+                        scene,
+                        eligibility,
+                        reason="degenerate_alignment",
+                        detail=(
+                            "the reconstruction cannot be aligned to the scene: "
+                            f"{error}"
+                        ),
+                        rejected={
+                            **eligibility["rejected"],
+                            "degenerate_alignment": eligibility["eligible_query_count"],
+                        },
+                        started=started,
+                    )
+                    scene = None
+                    continue
                 # The camera baseline every arm is judged on, from this plain
                 # arm alone: the shuffled arm below is a control on the time
                 # conditioning, not the model being measured. Reads only depth
@@ -2024,8 +2109,9 @@ def evaluate_held_out(
             else float(reference_tau(confidence_alpha))
         ),
         "confidence_nonfinite": confidence_nonfinite,
-        # Held-out scenes no anchor could supervise, each with the split that
-        # says why. "scenes" above counts the SCORED ones, so a reader can tell a
+        # Held-out scenes no anchor could supervise, or whose alignment was
+        # degenerate, each with its reason and the split that says why.
+        # "scenes" above counts the SCORED ones, so a reader can tell a
         # scene that was skipped from one that scored zero -- which the averages,
         # reducing over per_scene alone, would otherwise conflate.
         "skipped_scenes": skipped,
@@ -2899,8 +2985,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Plan only the first N records; for eyeballing a long manifest "
             "(manifest mode only: a sampled plan is exactly --num_steps long). "
-            "A --resume that changes it is refused; a checkpoint written before "
-            "it was stored resumes with a warning instead"
+            "A --resume compares the steps the kept rows plan, as for --manifest: "
+            "raising it on a run that has not wrapped resumes like an append"
         ),
     )
     parser.add_argument("--json_out", help="Write the plan report as JSON")
@@ -3529,11 +3615,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.02,
         help=(
-            "Abort if more than this share of attempted steps load a scene no "
-            "seated anchor can supervise (default: %(default)s). One such scene "
-            "is degenerate; a stream of them is an anchor spec that does not fit "
-            "the data, and the run would otherwise advance for days recording no "
-            "gradient"
+            "Abort if more than this share of attempted steps load a scene they "
+            "cannot supervise -- no seated anchor reaches a query, or the step's "
+            "reconstruction cannot be aligned to the scene (too few usable or "
+            "collinear points for the Sim(3)) -- (default: %(default)s). Such "
+            "steps are skipped and recorded with their reason. One such scene is "
+            "degenerate; a stream of them is an anchor spec that does not fit the "
+            "data, or a broken model, and the run would otherwise advance for days "
+            "recording no gradient"
         ),
     )
     training.add_argument(
@@ -3570,9 +3659,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "at 512). That 4:3 crop exists only when size // 14 is a multiple of "
             "4. At 392 or below the short side is resized to it and the crop is "
             "square. A size whose crop of a square frame (Kubric's are square) is "
-            "not a whole number of patches on both axes -- above 392, any whose "
-            "size // 14 is not a multiple of 4, 518 included -- is refused when "
-            "the flags are parsed. Every scene the run loads uses it. A --resume "
+            "not a whole number of patches on both axes is refused when the flags "
+            "are parsed: above 392, any whose size // 14 is not a multiple of 4 "
+            "(518 included); at 392 or below, any whose crop, the size rounded "
+            "down to even, is not a multiple of 14 (256 and 384 included). Every "
+            "scene the run loads uses it. A --resume "
             "that changes it is refused; a checkpoint written before it was "
             "stored resumes with a warning instead (default: %(default)s)"
         ),
@@ -3601,6 +3692,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "are metres x6, so 24 is 4 m; Panoptic's are metres x2.5, so 24 "
             "is 9.6 m). Mirrors the "
             "paired run's configs/train.yaml datasets.train.kubric_max_depth; "
+            "a --manifest replay reads the paired run's resolved value from "
+            ".hydra/config.yaml beside the manifest and refuses another cap "
+            "(a warning when that file is absent). "
             "MVTracker's loader defaults to 1000 whenever it is built without "
             "training args, which is every replay, and the difference is silent "
             "-- it moves geometry and labels rather than appearance "
@@ -3614,17 +3708,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=500,
         help=(
-            "Steps between held-out evals. Pinned to MVTracker's CURVE_EVAL_FREQ "
-            "so the two curves overlay step for step (default: %(default)s)"
+            "Steps between held-out evals; 0 switches the eval off, and with it "
+            "every read of --val_scenes_file. Pinned to MVTracker's "
+            "CURVE_EVAL_FREQ so the two curves overlay step for step "
+            "(default: %(default)s)"
         ),
     )
     evaluation.add_argument(
         "--val_scenes_file",
         help=(
             "JSON list of held-out scene names: distinct, non-empty strings. "
-            "Unless --eval_benchmark_clips replaces it, it is read, and each "
-            "name looked up in the pool at --val_data_root, before the model "
-            "load, so a malformed list or a name the pool lacks is refused there"
+            "Unless --eval_benchmark_clips replaces it or --eval_every is 0, it "
+            "is read, and each name looked up in the pool at --val_data_root, "
+            "before the model load, so a malformed list or a name the pool "
+            "lacks is refused there"
         ),
     )
     evaluation.add_argument(
@@ -4067,6 +4164,8 @@ def _validate_args(args: argparse.Namespace) -> None:
     # whose square crop is not a whole number of patches on both axes dies at
     # the first scene build or forward. The depth cap must be a cap: at 0 or
     # below it zeroes every label depth, and NaN or inf switch it off.
+    if args.size < 1:
+        raise ValueError(f"--size must be positive, got {args.size}")
     try:
         square = compute_image_transform(
             1, 1, size=args.size, patch_size=Arc.PATCH_SIZE
@@ -4336,6 +4435,14 @@ def _validate_args(args: argparse.Namespace) -> None:
                     "how many views a planned step seats"
                 )
     if _has_held_out(args):
+        # A window of more cameras than the budget seats no time at all; said
+        # by flag here rather than by select_times, which names neither.
+        if len(args.val_cameras) > args.observation_budget:
+            raise ValueError(
+                f"--val_cameras lists {len(args.val_cameras)} cameras, more than "
+                f"--observation_budget {args.observation_budget} can seat at one "
+                "time each in the held-out window"
+            )
         # The held-out window derives purely from flags, so its seating is
         # checkable here rather than at plan time.
         #
@@ -4671,23 +4778,87 @@ def open_step_history(output_dir, *, start_step: int) -> Path:
     appending a second, contradictory record for the same step. It reads only
     ``step`` and rewrites survivors verbatim, so nothing here migrates an earlier
     segment's rows: a run resumed on a commit that writes other columns keeps
-    both shapes, split at the resume step.
+    both shapes, split at the resume step. A fresh run keeps whatever is there
+    and appends. What is kept, and what is refused, is
+    :func:`kept_history_lines`'s.
     """
 
     path = Path(output_dir) / "history.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    if start_step > 0 and path.is_file():
-        kept = [
-            line
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip() and json.loads(line)["step"] < start_step
-        ]
+    if not path.is_file():
+        return path
+    kept, torn = kept_history_lines(path, start_step=start_step)
+    if torn is not None:
+        print(
+            f"WARNING {path}:{torn} is not a step record, a line torn by a crash "
+            "mid-append; dropped",
+            file=sys.stderr,
+        )
+    # A crash between a record and its newline leaves a whole last line with
+    # no terminator, which the next append would join.
+    with path.open("rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        if size:
+            handle.seek(-1, os.SEEK_END)
+        unterminated = size > 0 and handle.read(1) != b"\n"
+    if start_step > 0 or torn is not None or unterminated:
         # Rewritten through a rename, like every other artifact this writes: a
         # crash mid-rewrite must not leave half a curve behind.
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_text("".join(f"{line}\n" for line in kept), encoding="utf-8")
         temporary.replace(path)
     return path
+
+
+def kept_history_lines(path: Path, *, start_step: int) -> tuple[list[str], int | None]:
+    """The lines of ``path`` a run starting at ``start_step`` keeps, and the
+    line number of a torn last line it drops (or None).
+
+    Read-only, so main() runs it before the model load and open_step_history
+    again before the first step. A resume keeps the rows of the steps before
+    its start; a run from step 0 keeps every row. Appends are not fsynced, so a
+    node crash mid-append can tear the LAST line -- a step at or past the last
+    checkpoint, which a resume drops anyway -- and it is dropped at any start
+    step, so the next append starts a clean line. An unreadable line anywhere
+    else, or text that is not UTF-8, means the file was edited or corrupted: a
+    ValueError naming it.
+    """
+
+    if not path.is_file():
+        return [], None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(
+            f"{path} is not UTF-8 text ({error}); a crash cannot write that, so "
+            "this file was edited or corrupted. Move it aside and run again"
+        ) from error
+    rows = [
+        (number, line)
+        for number, line in enumerate(text.splitlines(), start=1)
+        if line.strip()
+    ]
+    kept, torn = [], None
+    for index, (number, line) in enumerate(rows):
+        try:
+            step = json.loads(line)["step"]
+            # Checked at every start step, so a line counts as a record or
+            # not whatever step the run starts at.
+            if type(step) is not int:
+                raise TypeError(f"step {step!r} is not an integer")
+            keep = start_step == 0 or step < start_step
+        except (ValueError, KeyError, TypeError) as error:
+            if index < len(rows) - 1:
+                raise ValueError(
+                    f"{path}:{number}: not a step record ({error}); only the last "
+                    "line can be torn by a crash, so this file was edited or "
+                    "corrupted. Move it aside and run again"
+                ) from error
+            torn = number
+            continue
+        if keep:
+            kept.append(line)
+    return kept, torn
 
 
 def append_step_history(path: Path, outcome: StepOutcome, *, pool: str | None = None) -> None:
@@ -4869,39 +5040,12 @@ def run_training(
 
         payload = read_trainer_state(args.resume)
         # Before any state is restored: a refused resume must leave the model,
-        # optimizer and RNG streams exactly as built. Its warnings are printed
-        # just before the first step, once nothing before it can refuse.
-        resume_warnings = check_resume_settings(payload.get("settings") or {}, args)
-        # After the settings check, so a changed --grad_accum gets that check's
-        # own refusal first. Inert at 1, where every step is a boundary -- which
-        # is what lets pre-flag and in-flight checkpoints resume untouched.
+        # optimizer and RNG streams exactly as built. main() ran the same checks
+        # before the model load; they run again here for every direct caller.
+        # Their warnings are printed just before the first step, once nothing
+        # before it can refuse.
+        resume_warnings = check_resume_payload(payload, args, plans=plans)
         resume_step = int(payload["step"])
-        if args.grad_accum > 1 and resume_step % args.grad_accum != 0:
-            # The one writer that produces a non-boundary step is the natural
-            # end of a run whose num_steps is not divisible by grad_accum: the
-            # tail write records num_steps itself, and the ceil below applies
-            # only on an interrupt. That partial window DID step, so nothing is
-            # lost -- but a segment resumed here would seat a second short
-            # window at the seam and silently average fewer draws than the
-            # flags claim, which is exactly the distortion the window
-            # arithmetic exists to prevent.
-            raise RuntimeError(
-                f"--resume checkpoint stops at micro-step {resume_step}, which "
-                f"is not a window boundary at --grad_accum {args.grad_accum} "
-                "(windows close at multiples of it). This is the natural end "
-                "of a run whose num_steps is not divisible by grad_accum: its "
-                "final short window already stepped, but a resumed segment "
-                "would seat another short window at the seam and silently "
-                "average fewer draws than the flags claim. Extend runs whose "
-                "num_steps is divisible by --grad_accum instead"
-            )
-        # The manifest's rows, against the step the run stopped at: an append
-        # changes no step trained before the old end. After the settings check,
-        # whose planning flags decide what the rows plan, and still before
-        # anything is restored.
-        resume_warnings += check_resume_manifest(
-            payload.get("settings") or {}, args, step=resume_step, plans=plans
-        )
         # The run's frozen alpha, restored before the first resumed step so it
         # is not re-resolved against a model that has since moved. Not a flag and
         # so not in either resume tier: it is derived state the checkpoint
@@ -4914,17 +5058,18 @@ def run_training(
             args.resolved_confidence_alpha = float(restored_alpha)
         # The weights, through the existing strict loader rather than a second
         # copy of the same overlay: it checks the key set against the model's own
-        # trainable parameters, so a patch from a different freeze mode is refused
-        # here instead of silently restoring a subset.
+        # trainable parameters, so a patch whose tensors differ from them is
+        # refused here instead of silently restoring a subset. (Another freeze
+        # mode never gets this far: check_resume_payload refused it above.)
         load_temporal_tracking_checkpoint(model, args.resume)
         optimizer.load_state_dict(payload["optimizer"])
         stored = [float(value) for value in payload["base_learning_rates"]]
-        if stored != base_learning_rates and owner:
-            print(
+        if stored != base_learning_rates:
+            # With the other resume warnings, just before the first step.
+            resume_warnings.append(
                 f"WARNING --resume carries base rates {stored} but this "
                 f"invocation's flags give {base_learning_rates}; the checkpoint's "
-                "are authoritative, so the flag change has NOT taken effect",
-                file=sys.stderr,
+                "are authoritative, so the flag change has NOT taken effect"
             )
         base_learning_rates = stored
         start_step = resume_step
@@ -4957,11 +5102,14 @@ def run_training(
         cuda_scene_provider(held_out.scene_provider) if held_out is not None else None
     )
 
-    # Prove the held-out set is reachable BEFORE spending training time on it.
-    # Without this a wrong --val_data_root surfaces at the first eval, which at
-    # --eval_every 500 is hours into a two-day allocation; the eval's own load is
-    # not covered by the step loop's skip policy, so it would end the run. This
-    # also exercises the CUDA move against the real provider at step 0.
+    # Prove every held-out scene loads, moves to the GPU and can be supervised
+    # BEFORE spending training time on it. main() already refused a missing
+    # --val_data_root and any listed name its pool lacks, before the model load;
+    # without this, a listed scene that fails to load surfaces at the first
+    # eval, which at --eval_every 500 is hours into a two-day allocation, and
+    # the eval's own load is not covered by the step loop's skip policy, so it
+    # would end the run. This also exercises the CUDA move against the real
+    # provider at step 0.
     # Deliberately NOT retained: this is a reachability check, not a cache, and
     # holding every held-out scene resident would cost GiB at a peak already
     # close to the guard.
@@ -5029,11 +5177,17 @@ def run_training(
         [plan.seq_name for plan in val_plans],
         unsupervisable=[entry["scene"] for entry in unsupervisable],
     )
-    # The resume's warnings, on rank 0 only like every other line of the run,
-    # and here, after every check that could still refuse the run before its
-    # first step -- the resume block's own, the replica check, the held-out
-    # preflight, the visual scenes -- so a line saying a value is stored from
-    # this segment on never precedes a refusal.
+    # Rank 0's own rows only: the file is the run's, and a resume rewrites it
+    # through a fixed .tmp name that two writers would interleave. Before the
+    # warnings below, since it refuses a file with an unreadable line before
+    # its last.
+    history_path = open_step_history(output_dir, start_step=start_step) if owner else None
+    # The resume's warnings, on rank 0 only like the run's other run-level
+    # lines (each rank prints only its own skip lines), and here, after every
+    # check that could still refuse the run before its first step -- the
+    # resume block's own, the replica check, the held-out preflight, the visual
+    # scenes, the history file's read -- so a line saying a value is stored
+    # from this segment on never precedes a refusal.
     if owner:
         for line in resume_warnings:
             print(line, file=sys.stderr)
@@ -5046,9 +5200,6 @@ def run_training(
         else None
     )
     history: list[StepOutcome] = []
-    # Rank 0's own rows only: the file is the run's, and a resume rewrites it
-    # through a fixed .tmp name that two writers would interleave.
-    history_path = open_step_history(output_dir, start_step=start_step) if owner else None
     evaluations: list[dict] = []
     # Per-stage eligibility, summed over this invocation's executed steps, so
     # whether an anchor set saturates eligibility on the real stream is read
@@ -5099,11 +5250,17 @@ def run_training(
         label: Counter() for label in (pool_labels or {}).values()
     }
     pool_consecutive_skips: Counter = Counter()
-    pool_unsupervisable: Counter = Counter()
-    # Steps whose scene loaded but no seated anchor could supervise, one record
-    # each with the split that says why. Kept apart from scene_load_skips: the
-    # remedy for those is the data root, for these the anchor spec.
+    # Each pool's unsupervisable steps by reason, as the run's are below.
+    pool_unsupervisable: dict[str, Counter] = {
+        label: Counter() for label in (pool_labels or {}).values()
+    }
+    # Steps whose scene loaded but which no anchor could supervise -- no seated
+    # anchor reached a query, or the reconstruction could not be aligned -- one
+    # record each with the reason and the split that says why, and their count
+    # by reason, which the bound reads. Kept apart from scene_load_skips: the
+    # remedy for those is the data root.
     unsupervisable_steps: list[dict] = []
+    unsupervisable_reasons: Counter = Counter()
     # Steps tried in THIS invocation, the denominator both skip guards and the
     # end-of-run print share. Bound before the loop so a run that starts at
     # its horizon still reports 0.
@@ -5246,12 +5403,12 @@ def run_training(
                 # reason the counter still ADVANCES (see above). Its own tally
                 # and its own guard: this scene loaded, so it is neither a
                 # broken root nor a run of load failures. Raised before any
-                # forward, so the window's accumulated gradient is untouched and
+                # backward, so the window's accumulated gradient is untouched and
                 # window_executed stays put.
                 unsupervisable = {
                     "step": step,
                     "scene": error.scene,
-                    "reason": "no_supervised_sample",
+                    "reason": error.reason,
                     "eligibility": error.eligibility,
                 }
                 if pool is not None:
@@ -5262,13 +5419,14 @@ def run_training(
                     unsupervisable["rank"] = rank
                 unsupervisable_steps.append(unsupervisable)
                 print(f"step={step} scene={plan.seq_name}{pool_log}{rank_log} skipped: {error}")
+                unsupervisable_reasons[error.reason] += 1
                 check_unsupervisable_rate(
-                    len(unsupervisable_steps),
+                    unsupervisable_reasons,
                     attempted=attempted,
                     max_fraction=args.max_unsupervisable_fraction,
                 )
                 if pool is not None:
-                    pool_unsupervisable[pool] += 1
+                    pool_unsupervisable[pool][error.reason] += 1
                     check_unsupervisable_rate(
                         pool_unsupervisable[pool],
                         attempted=pool_attempted[pool],
@@ -5588,9 +5746,11 @@ def run_training(
         "interrupted_by": interrupted,
         "scene_cache": totals["scene_cache"],
         "scene_load_skips": dict(sorted(totals["scene_load_skips"].items())),
-        # Steps whose scene loaded but no seated anchor could supervise, each
-        # with the split that says why -- the eval's skipped_scenes shape plus
-        # the step. A list rather than a count beside one: the count is its
+        # Steps whose scene loaded but could not be supervised -- no seated
+        # anchor reached a query, or the reconstruction could not be aligned --
+        # each with its reason and the split that says why: the eval's
+        # skipped_scenes shape plus the step, and the pool and the rank where
+        # those apply. A list rather than a count beside one: the count is its
         # length, and two facts cannot disagree.
         "unsupervisable_steps": totals["unsupervisable_steps"],
         "eligibility_totals": totals["eligibility_totals"],
@@ -5730,8 +5890,9 @@ def _checkpoint_settings(args) -> dict:
         # The plan summary's name for --exclude_data_root, so the checkpoint
         # and run_summary.json read alike.
         "excluded_data_roots": list(args.exclude_data_root),
-        # A manifest's truncation: how many records main() plans, so where the
-        # stream wraps. None without it, which pool mode, refusing the flag,
+        # A manifest's truncation, for the record: which rows main() plans.
+        # Compared through manifest_records below, by the steps it plans, not
+        # by itself. None without it, which pool mode, refusing the flag,
         # always is.
         "max_records": None if args.max_records is None else int(args.max_records),
         # What a replayed manifest planned: how many rows it read, and the
@@ -5788,10 +5949,10 @@ def _checkpoint_settings(args) -> dict:
         "confidence_weight": float(args.confidence_weight),
         "sync_weight": float(args.sync_weight),
         "velocity_weight": float(args.velocity_weight),
-        # The point term's weight, refused like the three above. It is also
-        # what refuses a resume across the geometry preset by name: parse time
-        # ties a positive weight to that preset, and the freeze mode itself is
-        # refused by the patch loader against the payload's top-level field.
+        # The point term's weight, refused like the three above. Parse time
+        # ties a positive weight to the geometry preset; the freeze mode itself
+        # is refused by name before this comparison, by check_resume_payload
+        # against the payload's top-level field.
         "point_weight": float(args.point_weight),
         # The knee of the position term and of every term built on it, refused
         # like a loss weight: a changed knee is a changed objective. Coerced like
@@ -5970,8 +6131,11 @@ def _write_checkpoint(
 # size sets every observation's crop and patch grid, so the label grid and the
 # held-out window's resolution; dataset_name carries MVTracker's loading
 # options (depth noise, the depth source); min_shared_queries decides which
-# loaded scenes train and which are skipped. max_records is a plan key: it
-# decides how many manifest records are planned, so where the stream wraps.
+# loaded scenes train and which are skipped. max_records is stored but in
+# neither tier: it decides which manifest rows are planned, and the planned
+# steps themselves are what check_resume_manifest compares, so a raised cap on
+# a run that has not wrapped is an append like any other, and a cap at or past
+# the manifest's end replays the stream the run trained.
 # grad_clip is refused on grad_accum's ground: another threshold rescales every
 # update whose norm exceeds the lower of the two, a different optimisation under
 # a continued step counter that nothing in the history would show.
@@ -6001,7 +6165,6 @@ _RESUME_SETTINGS_REFUSED = (
     "min_views",
     "max_time_indices",
     "excluded_data_roots",
-    "max_records",
     "scene_sampler",
     "query_anchors",
     "adaptive_query_anchors",
@@ -6141,19 +6304,154 @@ _RESUME_SETTINGS_ABSENT_DEFAULTS = {
 # which value such a checkpoint trained under, and refusing it would strand
 # every run written before the key was stored, so it resumes unverified, with a
 # warning that names the value this invocation brings. A checkpoint that does
-# store the key is compared like any other refused key. These are the seven keys
+# store the key is compared like any other refused key. These are the six keys
 # added after live runs began: before them a checkpoint recorded none of these
-# values, and run_summary.json only some of the flags (never min_shared_queries,
-# max_records or a hash of the base weights).
+# values, and run_summary.json only some of the flags (never min_shared_queries
+# or a hash of the base weights).
 _RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT = (
     "huber_delta_m",
-    "max_records",
     "size",
     "dataset_name",
     "min_shared_queries",
     "base_weights",
     "grad_clip",
 )
+
+
+# What a refused key's change does, the same for every one of them.
+_RESUME_CONSEQUENCE = (
+    "That would replay a different stream -- or the same stream under a "
+    "different objective, geometry or numerics -- while the step counter "
+    "continues, and report it as one run"
+)
+
+
+def _flag_tokens(key: str, value) -> list[str]:
+    """The argv that sets flag ``--key`` back to a stored ``value``.
+
+    Empty when the value is the flag's absence: a false switch, or None for a
+    flag whose default is None. --confidence_alpha stores 'auto' as None, so
+    it is spelled out. Every refused key but the four in _resume_remedy's
+    special cases is its flag's own dest, and a test parses these tokens back
+    to the stored value.
+    """
+
+    flag = f"--{key}"
+    if key == "confidence_alpha" and value is None:
+        return [flag, "auto"]
+    if isinstance(value, bool):
+        return [flag] if value else []
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [flag, *(str(item) for item in value)]
+    return [flag, str(value)]
+
+
+def _resume_remedy(key: str, trained, current) -> str:
+    """What brings a refused resume back to the run's ``trained`` value.
+
+    A flag by its argv; the four keys no flag names by their source: the base
+    weights' files, the WORLD_SIZE launch variable, the pool flags and index
+    behind the sampled stream's identity, and --exclude_data_root's repeats.
+    """
+
+    if key == "base_weights":
+        return (
+            "pass a --checkpoint_dir holding the config.json and weights the "
+            "run trained from"
+        )
+    if key == "world_size":
+        return (
+            f"launch it as {trained} process(es), one per GPU, as the run "
+            f"trained (WORLD_SIZE={trained}, or unset when 1)"
+        )
+    if key == "excluded_data_roots":
+        if not trained:
+            return "drop every --exclude_data_root"
+        roots = " ".join(f"--exclude_data_root {root}" for root in trained)
+        return f"pass {roots} and no other"
+    if key == "scene_sampler":
+        if trained is None:
+            return (
+                "the run replayed a manifest: pass its --manifest in place of "
+                "--scene_pool"
+            )
+        if current is None:
+            return (
+                f"the run sampled the pool at {trained['pool']}: pass --scene_pool "
+                f"{trained['pool']} in place of --manifest"
+            )
+        restore = []
+        for field in sorted(set(trained) | set(current)):
+            if trained.get(field) == current.get(field):
+                continue
+            source = SAMPLER_IDENTITY_SOURCES[field]
+            value = trained.get(field)
+            if value is None:
+                restore.append(f"drop {source}")
+            elif field.endswith("index_hash"):
+                restore.append(
+                    f"{source} (content hash {str(value)[:12]}...; an index "
+                    "rebuilt since, after a re-pack or --build_pool_index, is a "
+                    "new stream no resume continues)"
+                )
+            else:
+                restore.append(f"{source} {value}")
+        return "restore " + "; ".join(restore)
+    tokens = _flag_tokens(key, trained)
+    return f"pass {' '.join(tokens)}" if tokens else f"drop --{key}"
+
+
+def check_resume_payload(payload: dict, args, *, plans) -> list[str]:
+    """Every check a --resume must pass that needs no model, in order.
+
+    The freeze mode (the patch holds that preset's trainable tensors), the
+    stored settings (check_resume_settings), the accumulation-window boundary,
+    then the manifest's planned steps (check_resume_manifest, after the
+    settings, whose planning flags decide what the rows plan). Raises on
+    a refusal and otherwise returns the warning lines. main() calls it before
+    the model load, on read_trainer_settings' tensor-free read, so a refused
+    resume ends at the command line; run_training calls it again before it
+    restores anything, for every caller that is not main().
+    """
+
+    # The preset first: the patch holds that preset's trainable tensors, so
+    # under another the strict load would refuse it -- after the model load.
+    trained_mode = payload.get("freeze_mode")
+    if trained_mode != args.freeze_mode:
+        raise RuntimeError(
+            f"--resume checkpoint was trained under --freeze_mode {trained_mode} "
+            f"but this invocation has --freeze_mode {args.freeze_mode}: its patch "
+            "holds that preset's trainable tensors, so it cannot continue under "
+            f"another; pass --freeze_mode {trained_mode}, or start a fresh run "
+            "without --resume"
+        )
+    settings = payload.get("settings") or {}
+    lines = check_resume_settings(settings, args)
+    # After the settings check, so a changed --grad_accum gets that check's
+    # own refusal first. Inert at 1, where every step is a boundary -- which
+    # is what lets pre-flag and in-flight checkpoints resume untouched.
+    step = int(payload["step"])
+    if args.grad_accum > 1 and step % args.grad_accum != 0:
+        # The one writer that produces a non-boundary step is the natural end
+        # of a run whose num_steps is not divisible by grad_accum: the tail
+        # write records num_steps itself, and the ceil below applies only on
+        # an interrupt. That partial window DID step, so nothing is lost --
+        # but a segment resumed here would seat a second short window at the
+        # seam and silently average fewer draws than the flags claim, which
+        # is exactly the distortion the window arithmetic exists to prevent.
+        raise RuntimeError(
+            f"--resume checkpoint stops at micro-step {step}, which is not a "
+            f"window boundary at --grad_accum {args.grad_accum} (windows close "
+            "at multiples of it). This is the natural end of a run whose "
+            "num_steps is not divisible by grad_accum: its final short window "
+            "already stepped, but a resumed segment would seat another short "
+            "window at the seam and silently average fewer draws than the flags "
+            "claim. Extend runs whose num_steps is divisible by --grad_accum "
+            "instead"
+        )
+    return lines + check_resume_manifest(settings, args, step=step, plans=plans)
 
 
 def check_resume_settings(stored: dict, args) -> list[str]:
@@ -6196,29 +6494,19 @@ def check_resume_settings(stored: dict, args) -> list[str]:
             if current[key] != implied:
                 raise RuntimeError(
                     f"--resume checkpoint predates {key!r}, so the run it "
-                    f"continues was necessarily {key}={implied!r}, but this "
-                    f"invocation has {key}={current[key]!r}. Turning a loss "
-                    "term on mid-stream reports one curve over two objectives "
-                    "-- and the reported `loss` stays the position-only Huber "
-                    "either way, so nothing in the history would show it; "
-                    "start a fresh run without --resume"
+                    f"continues was necessarily {key}={implied!r} -- no other "
+                    "value existed when it was written -- but this invocation "
+                    f"has {key}={current[key]!r}. {_RESUME_CONSEQUENCE}; "
+                    f"{_resume_remedy(key, implied, current[key])}, or start a "
+                    "fresh run without --resume"
                 )
             continue
         if stored[key] != current[key]:
-            # The base weights are a hash, not a flag: the same --checkpoint_dir
-            # can hold other bytes, so the remedy names the weights.
-            remedy = (
-                "pass a --checkpoint_dir holding the weights the run trained from"
-                if key == "base_weights"
-                else "restore the flag"
-            )
             raise RuntimeError(
                 f"--resume checkpoint carries {key}={stored[key]!r} but this "
-                f"invocation has {key}={current[key]!r}. That would replay a "
-                "different stream -- or the same stream under different "
-                "geometry or numerics -- while the step counter continues, "
-                f"and report it as one run; {remedy}, or start a fresh run "
-                "without --resume"
+                f"invocation has {key}={current[key]!r}. {_RESUME_CONSEQUENCE}; "
+                f"{_resume_remedy(key, stored[key], current[key])}, or start a "
+                "fresh run without --resume"
             )
     lines = []
     if unverified:
@@ -6250,9 +6538,11 @@ def check_resume_manifest(stored: dict, args, *, step: int, plans) -> list[str]:
     file order, so a manifest that only grew -- MVTracker appends while its own
     run goes on -- plans every earlier step exactly as before:
 
-    - the same planned steps resume silently, whatever the path, the lines'
-      formatting, rows the planner skips or row fields no plan carries (an
-      edit to any field of a planned step counts, read by a step or not);
+    - the same planned steps resume: silently when the stored identity is
+      unchanged, whatever the path, the lines' formatting, or an edit to a
+      row the planner skips or to a row field no plan carries; with a warning
+      when rows the planner skips were added or removed (an edit to any field
+      of a planned step changes a step, read by the step or not);
     - when this invocation's first steps are the run's, the steps after them
       resume with a warning while the run has not wrapped (``step`` at most
       the old planned count), and always when there are none; then every step
@@ -6290,18 +6580,49 @@ def check_resume_manifest(stored: dict, args, *, step: int, plans) -> list[str]:
             "step counter continues; start a fresh run without --resume"
         )
     trained = previous["planned"]
+    # The rows the run planned from, kept by --max_records or by a copy of the
+    # manifest's first rows (a job may pass no --max_records): either plans the
+    # run's own steps, unless a row the planner skips was added or removed
+    # among them since, which moves the count. The remedy wherever the rows
+    # read decide a refusal.
+    rows = previous["records"]
+    run_rows = (
+        f"replay only the {rows} rows the run planned from, with --max_records "
+        f"{rows} or a copy of the manifest's first {rows} rows (counted again if "
+        "a row the planner skips was added or removed among them since)"
+    )
+    cap = None if args.max_records is None else int(args.max_records)
     if plan_identity(plans[:trained]) != {
         "planned": trained,
         "sha256": previous["sha256"],
     }:
+        # A cap cuts a plan short only at its end, so it explains the mismatch
+        # only when it keeps fewer rows than the run planned from and leaves
+        # fewer steps than the run's manifest planned; any other mismatch is
+        # the rows' own.
+        if (
+            cap is not None
+            and current["records"] == cap < rows
+            and len(plans) < trained
+        ):
+            remedy = (
+                f"--max_records {cap} leaves {len(plans)} planned steps, fewer "
+                f"than the {trained} the run's manifest planned: {run_rows}"
+            )
+        else:
+            remedy = (
+                "An edited, inserted, reordered or removed row, or another file: "
+                "point --manifest at the manifest the run was replaying. The same "
+                "file planned differently (a planner change in this code): resume "
+                "on the commit the run was planned with"
+            )
         raise RuntimeError(
             f"--resume checkpoint replayed manifest_records={previous!r} but this "
             f"invocation's --manifest has manifest_records={current!r}, whose "
-            f"first {trained} planned steps differ from the {trained} the run's "
-            "manifest planned: an edited, reordered or removed row, another file "
-            "or a changed planner changes the stream the run was replaying while "
-            "the step counter continues. Point --manifest at the manifest the run "
-            "was replaying, or start a fresh run without --resume"
+            f"{len(plans)} planned steps do not start with the {trained} the "
+            "run's manifest planned, so the stream the run was replaying would "
+            f"change while the step counter continues. {remedy}. Or start a "
+            "fresh run without --resume"
         )
     if step > trained and len(plans) > trained:
         raise RuntimeError(
@@ -6309,15 +6630,18 @@ def check_resume_manifest(stored: dict, args, *, step: int, plans) -> list[str]:
             "its manifest planned, so the run wrapped and trained its first "
             f"steps again; the {len(plans) - trained} steps planned since would "
             "replace those repeats (plans[step % len(plans)]) and change steps it "
-            "already trained. Point --manifest at a copy of the first "
-            f"{previous['records']} rows, or start a fresh run without --resume"
+            f"already trained. To continue it, {run_rows}; or start a fresh run "
+            "without --resume"
         )
+    stored_cap = stored.get("max_records", cap)
+    cap_note = "" if stored_cap == cap else f"; --max_records {stored_cap} -> {cap}"
     return [
-        "WARNING --manifest has changed since the checkpoint was written "
-        f"({previous['records']} -> {current['records']} rows, {trained} -> "
-        f"{len(plans)} planned steps), but its first {trained} planned steps are "
-        "the run's, so every step it trained plans the same and it continues as "
-        "one uninterrupted replay of the current manifest"
+        "WARNING the manifest rows this run reads have changed since the "
+        f"checkpoint was written ({previous['records']} -> {current['records']} "
+        f"rows, {trained} -> {len(plans)} planned steps{cap_note}), but its first "
+        f"{trained} planned steps are the run's, so every step it trained plans "
+        "the same and it continues as one uninterrupted replay of the current "
+        "manifest"
     ]
 
 
@@ -6440,7 +6764,10 @@ def _build_pool_index_action(args, parser) -> None:
             print(f"check_clips={len(clips)} clips pass")
         built.append((args.extra_pool, document, []))
     for pool, document, zero_view in built:
-        path = write_pool_index(pool, document)
+        try:
+            path = write_pool_index(pool, document)
+        except OSError as exc:
+            parser.error(f"cannot write the pool index into {pool}: {exc}")
         for name in zero_view:
             print(
                 f"WARNING scene {name!r} has no views and is left out of the index, "
@@ -6453,17 +6780,108 @@ def _build_pool_index_action(args, parser) -> None:
         )
 
 
+def _check_paired_run_config(manifest_path: Path, kubric_max_depth: float) -> list[str]:
+    """Check this replay against the paired MVTracker run's own resolved config.
+
+    Hydra writes the run's config, overrides included, to .hydra/config.yaml
+    in its experiment_path, the manifest's own directory -- the record of what
+    that manifest was drawn under. A depth cap other than --kubric_max_depth
+    trains every replayed step on other labels and geometry (depth beyond the
+    cap is marked invalid), so it raises ValueError. The training-only
+    augmentations the replay never applies -- camera noise, a depth source
+    drawn per sample -- give a warning line each when the run had them on, as
+    does a config that is absent or unreadable. Returns the warning lines.
+    """
+
+    path = manifest_path.resolve().parent / ".hydra" / "config.yaml"
+    if not path.is_file():
+        return [
+            f"WARNING {path} is not beside the manifest, so --kubric_max_depth "
+            f"{kubric_max_depth} cannot be checked against the paired run's own "
+            "config"
+        ]
+    try:
+        import yaml
+
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cap = float(config["datasets"]["train"]["kubric_max_depth"])
+    except Exception as error:
+        return [
+            f"WARNING {path} gives no datasets.train.kubric_max_depth ({error!r}), "
+            f"so --kubric_max_depth {kubric_max_depth} cannot be checked against it"
+        ]
+    if cap != float(kubric_max_depth):
+        raise ValueError(
+            f"--kubric_max_depth {kubric_max_depth}, but the paired run's "
+            f"resolved config {path} trained at datasets.train.kubric_max_depth "
+            f"{cap:g}: every replayed step would see other labels and geometry. "
+            f"Pass --kubric_max_depth {cap:g}"
+        )
+    augmentations = config.get("augmentations") or {}
+    replay = {
+        "camera_params_noise": "applies no camera noise",
+        "variable_depth_type": "trains every row on ground-truth depth",
+    }
+    return [
+        f"WARNING the paired run trained with augmentations.{key} on ({path}), "
+        f"which the replay cannot reproduce: it {what}"
+        for key, what in replay.items()
+        if augmentations.get(key)
+    ]
+
+
+def _read_manifest_records(path: Path, *, max_records, flag: str) -> list[dict]:
+    """A manifest's records as the planner reads them, or a ValueError naming why not.
+
+    The one reader both routes into the planner use. read_manifest is vendored
+    and cannot change, so what it lets through as a traceback is caught here:
+    a missing or unreadable file, a malformed line (its error names the
+    line), text that is not UTF-8, and a line that is valid JSON but not a
+    record object. Then the --max_records truncation, and a manifest that
+    holds no records. A record's fields are plan_record's to check, as it
+    reads them.
+    """
+
+    if not path.is_file():
+        raise ValueError(f"{flag} {path}: manifest not found")
+    try:
+        records = read_manifest(path)
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{flag} {path} is not UTF-8 text: {error}") from error
+    except ValueError as error:
+        raise ValueError(f"{flag} {error}") from error
+    except OSError as error:
+        raise ValueError(f"{flag} {path} cannot be read: {error}") from error
+    # Every line before the truncation, as read_manifest parses every line: a
+    # line past --max_records that is not a record object is the same damage
+    # as one that is not JSON.
+    objects = [
+        position
+        for position, record in enumerate(records, start=1)
+        if not isinstance(record, dict)
+    ]
+    if objects:
+        raise ValueError(
+            f"{flag} {path}: record(s) {objects[:8]} (counting non-blank lines "
+            "from 1) are not JSON objects"
+        )
+    if max_records is not None:
+        records = records[:max_records]
+    if not records:
+        raise ValueError(f"{flag} {path} holds no records")
+    return records
+
+
 def _sampler_from_manifest_action(args, parser, plan_kwargs) -> bool:
     """``--sampler_from_manifest``: the like-for-like check; True on PASS."""
 
     manifest_path = Path(args.sampler_from_manifest)
-    if not manifest_path.is_file():
-        parser.error(f"manifest not found: {manifest_path}")
-    records = read_manifest(manifest_path)
-    if args.max_records is not None:
-        records = records[: args.max_records]
-    if not records:
-        parser.error(f"{manifest_path} holds no records")
+    try:
+        records = _read_manifest_records(
+            manifest_path, max_records=args.max_records, flag="--sampler_from_manifest"
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         result = compare_sampler_against_manifest(records, **plan_kwargs)
     except ManifestPlanError as exc:
@@ -6510,8 +6928,70 @@ def _check_training_paths(args) -> None:
 
     if args.resume is not None and not Path(args.resume).is_file():
         raise ValueError(f"--resume {args.resume} is not a file")
-    if args.val_data_root is not None and not Path(args.val_data_root).is_dir():
+    if _reads_held_out_list(args) and not Path(args.val_data_root).is_dir():
         raise ValueError(f"--val_data_root {args.val_data_root} is not a directory")
+
+
+def _checked_resume_step(args, plans) -> int:
+    """check_resume_payload on the mapped read of --resume, returning only its step.
+
+    The payload -- the optimizer state mapped, not loaded -- is released when
+    this returns. A run that resumes in place replaces that very file at its
+    first save, and a mapping held for the segment would keep the old file's
+    blocks allocated on disk (several GB) until the process exits.
+    """
+
+    payload = read_trainer_settings(args.resume)
+    check_resume_payload(payload, args, plans=plans)
+    return int(payload["step"])
+
+
+def _loader_refusal(flag: str, root, error: Exception) -> SceneProviderError:
+    """What MVTracker's loader raised building the pool at ``root``, named by
+    the flag that pointed there.
+
+    The loader reads every directory and .zip archive of the root as a scene
+    (names starting with . or _ aside) and dies on the first it cannot use,
+    naming neither the root nor the scene: a bare int() error for an entry that
+    is not a scene number -- a split root's kubric-multiview/, a stray
+    directory -- and a zip or int() error from inside a scene. The root's own
+    listing by the loader's rule (list_pool) names every entry it refuses, so
+    where it refuses the root its reason is the message; otherwise the first
+    scene whose views cannot be counted, as the loader counts them
+    (scene_view_count), is named. Only the refusal path pays for that scan.
+    """
+
+    try:
+        scenes = list_pool(root, kind=KUBRIC_POOL)
+    except ScenePoolError as listing:
+        return SceneProviderError(f"{flag} {root}: {listing}")
+    for name, path in scenes.items():
+        try:
+            scene_view_count(path)
+        except Exception as scene_error:
+            return SceneProviderError(
+                f"{flag} {root}: MVTracker's loader refused it: scene {name!r} at "
+                f"{path} cannot be read ({type(scene_error).__name__}: {scene_error})"
+            )
+    return SceneProviderError(
+        f"{flag} {root}: MVTracker's loader refused it: {type(error).__name__}: {error}"
+    )
+
+
+def _reads_held_out_list(args) -> bool:
+    """Whether this run reads --val_scenes_file and the pool at --val_data_root.
+
+    Not when a benchmark clip set replaces the list, and not at --eval_every 0,
+    where no eval runs: a held-out set nothing scores must cost no list read,
+    pool scan or preflight, and refuse no run over a name the pool lacks. The
+    held-out window's flag checks in _validate_args still apply there: they
+    read no file. 4I4 passes the val flags on every launch, so this, not the
+    operator, decides.
+    """
+
+    return bool(args.val_scenes_file) and args.eval_benchmark_clips is None and (
+        args.eval_every > 0
+    )
 
 
 def main() -> None:
@@ -6559,18 +7039,28 @@ def main() -> None:
 
     if args.manifest is not None:
         manifest_path = Path(args.manifest)
-        if not manifest_path.is_file():
-            parser.error(f"manifest not found: {manifest_path}")
-        records = read_manifest(manifest_path)
-        if args.max_records is not None:
-            records = records[: args.max_records]
-        if not records:
-            parser.error(f"{manifest_path} holds no records")
+        try:
+            records = _read_manifest_records(
+                manifest_path, max_records=args.max_records, flag="--manifest"
+            )
+            # Before the plan, so the plan pass -- the submit-time gate --
+            # refuses a replay at another depth cap than its paired run's.
+            paired = _check_paired_run_config(manifest_path, args.kubric_max_depth)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if owner:
+            for line in paired:
+                print(line, file=sys.stderr)
 
-        versions = {record.get("manifest_version") for record in records}
-        if versions != {MANIFEST_VERSION}:
+        # As JSON text: a list or object version is not hashable, and a
+        # warning must not end the run.
+        versions = {
+            json.dumps(record.get("manifest_version"), sort_keys=True)
+            for record in records
+        }
+        if versions != {json.dumps(MANIFEST_VERSION)}:
             print(
-                f"WARNING manifest_version {sorted(versions, key=str)} against the "
+                f"WARNING manifest_version {sorted(versions)} against the "
                 f"vendored schema's {MANIFEST_VERSION}; a key may have changed "
                 "meaning. Re-vendor arc/training/sample_manifest.py from mvtracker "
                 "rather than reading the difference by hand.",
@@ -6581,14 +7071,6 @@ def main() -> None:
             tally = plan_manifest(records, **plan_kwargs)
         except ManifestPlanError as exc:
             parser.error(str(exc))
-        # What this run replays, as the checkpoint stores it: the steps the
-        # rows plan, by content rather than the path -- as scene_sampler
-        # stores a pool's index hash -- and how many rows they came from.
-        # check_resume_manifest compares them.
-        args.manifest_records = {
-            "records": len(records),
-            **plan_identity(tally.planned),
-        }
         source_label = str(manifest_path)
     else:
         # The index, never the archives: --plan_only keeps its "no scene data"
@@ -6651,7 +7133,10 @@ def main() -> None:
         _print_plan(tally, summary, labels=_pool_labels(args))
 
     if args.json_out and owner:
-        Path(args.json_out).write_text(json.dumps(summary, indent=2) + "\n")
+        try:
+            Path(args.json_out).write_text(json.dumps(summary, indent=2) + "\n")
+        except OSError as exc:
+            parser.error(f"--json_out {args.json_out} cannot be written: {exc}")
         print(f"summary={args.json_out}")
 
     # stderr is unbuffered and stdout is not, so without this the verdict lands
@@ -6707,6 +7192,17 @@ def main() -> None:
         print(f"PASS planned {len(tally.planned)} steps from {source_label}")
         return
 
+    # What a manifest run replays, as its checkpoints store it: the steps the
+    # rows plan, by content rather than the path -- as scene_sampler stores a
+    # pool's index hash -- and how many rows they came from.
+    # check_resume_manifest compares them. After the plan-only return: a plan
+    # pass stores nothing, and the hash reads every planned step.
+    if args.manifest is not None:
+        args.manifest_records = {
+            "records": len(records),
+            **plan_identity(tally.planned),
+        }
+
     if not args.checkpoint_dir or not args.output_dir:
         parser.error("--checkpoint_dir and --output_dir are required to train")
     try:
@@ -6728,10 +7224,36 @@ def main() -> None:
     # which the load then reads back from the page cache.
     try:
         args.base_weights = base_weights_identity(args.checkpoint_dir)
-    except FileNotFoundError as exc:
+    except OSError as exc:
+        # Missing weights, an unresolvable Hub id, or a file this user
+        # cannot read.
         parser.error(str(exc))
     if owner:
         print(f"base_weights={args.base_weights} ({args.checkpoint_dir})")
+
+    # A refused --resume ends here, at the command line, rather than after the
+    # model load: the checks run_training repeats before it restores anything,
+    # on a read that maps the optimizer state instead of loading it. After the
+    # hash, which the stored settings are compared against; their warnings are
+    # run_training's to print, just before the first step.
+    start_step = 0
+    if args.resume is not None:
+        try:
+            start_step = _checked_resume_step(args, tally.planned)
+        except (RuntimeError, ValueError) as exc:
+            # ValueError: a file that cannot be read as a checkpoint
+            # (read_trainer_settings names it); RuntimeError: a refused
+            # setting, or a payload that is no trainer checkpoint.
+            parser.error(str(exc))
+    # The run's history.jsonl as open_step_history will read it before the
+    # first step: a line edited or corrupted before its last is refused here,
+    # before the load, on every rank alike (only rank 0 opens it later).
+    try:
+        kept_history_lines(
+            Path(args.output_dir) / "history.jsonl", start_step=start_step
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from arc.training.scene_provider import MVTrackerSceneProvider, SceneProviderError
 
@@ -6761,32 +7283,46 @@ def main() -> None:
     # provider; a benchmark clip set has its own, opened by _open_benchmark
     # above.
     training_provider = provider
+    clip_provider = None
     if args.extra_pool is not None:
         from arc.training.scene_provider import (
             DumpClipSceneProvider,
             SceneProviderByRoot,
         )
 
+        clip_provider = DumpClipSceneProvider(
+            size=args.size,
+            min_shared_queries=args.min_shared_queries,
+            max_depth=args.kubric_max_depth,
+            query_anchor_slots=parse_query_anchor_slots(
+                args.query_anchors, flag="--query_anchors"
+            ),
+            adaptive_query_anchors=args.adaptive_query_anchors,
+            input_depth=args.depth_input,
+            input_camera_vectors=args.camera_input,
+        )
         training_provider = SceneProviderByRoot(
-            {
-                str(args.scene_pool): provider,
-                str(args.extra_pool): DumpClipSceneProvider(
-                    size=args.size,
-                    min_shared_queries=args.min_shared_queries,
-                    max_depth=args.kubric_max_depth,
-                    query_anchor_slots=parse_query_anchor_slots(
-                        args.query_anchors, flag="--query_anchors"
-                    ),
-                    adaptive_query_anchors=args.adaptive_query_anchors,
-                    input_depth=args.depth_input,
-                    input_camera_vectors=args.camera_input,
-                ),
-            }
+            {str(args.scene_pool): provider, str(args.extra_pool): clip_provider}
         )
     try:
         # MVTracker's own parse of the name, which every dataset the provider
         # builds starts from; it needs MVTracker importable, as every step does.
         provider.loader_kwargs()
+        # The pool as the loader lists it now against the index the stream was
+        # drawn from: a re-pack since would make a step draw a camera its scene
+        # lost. The scan is the one the steps load from (cached per root), at
+        # the data_root strings the plans carry. The extra pool's clips by name.
+        if args.scene_pool is not None:
+            try:
+                provider.check_pool_index(str(args.scene_pool), index)
+            except SceneProviderError:
+                raise
+            except Exception as error:
+                # The loader's own failure building the pool (a ValueError,
+                # a zipfile.BadZipFile from a damaged archive, ...).
+                raise _loader_refusal("--scene_pool", args.scene_pool, error) from error
+        if clip_provider is not None:
+            clip_provider.check_pool_index(str(args.extra_pool), extra.index)
         # Built on every rank -- the preflight in run_training refuses a bad
         # held-out set on every rank alike -- though only rank 0 scores it.
         held_out = _held_out_set(args, provider, benchmark_provider)
@@ -6796,7 +7332,16 @@ def main() -> None:
         if held_out is not None and held_out.benchmark is None:
             # The list's names against the pool, scanned once here; the
             # preflight loads every scene from the same cached dataset.
-            provider.require_scenes(args.val_data_root, held_out_names)
+            try:
+                provider.require_scenes(args.val_data_root, held_out_names)
+            except SceneProviderError as error:
+                raise SceneProviderError(
+                    f"--val_scenes_file {args.val_scenes_file}: {error}; fix the "
+                    "list, or point --val_data_root at the pool that holds them"
+                ) from error
+            except Exception as error:
+                # The loader's own failure building the pool, as above.
+                raise _loader_refusal("--val_data_root", args.val_data_root, error) from error
         _check_visual_scenes_held_out(args.eval_visual_scenes, held_out_names)
     except (ValueError, SceneProviderError) as exc:
         parser.error(str(exc))
@@ -6958,12 +7503,17 @@ def main() -> None:
         # in the other repo and moves independently of this one.
         # None for a sampled run; scene_source above says what it was instead.
         "manifest": None if args.manifest is None else str(args.manifest),
+        # What that manifest planned, as the checkpoint stores and a resume
+        # compares it: the path alone does not say which steps were replayed.
+        "manifest_records": args.manifest_records,
         "checkpoint_dir": str(args.checkpoint_dir),
         # What that directory held, as base_weights_identity hashes it: the path
         # alone does not say which base weights a run trained against.
         "base_weights": args.base_weights,
         "dataset_name": args.dataset_name,
         "size": args.size,
+        # The track-pool minimum, which decides which loaded scenes train.
+        "min_shared_queries": args.min_shared_queries,
         "val_scenes_file": (
             None if args.val_scenes_file is None else str(args.val_scenes_file)
         ),
@@ -7250,8 +7800,8 @@ def _val_scene_names(args) -> list[str]:
         or not all(isinstance(name, str) and name for name in names)
     ):
         raise ValueError(
-            f"--val_scenes_file {path} must hold a non-empty JSON list of scene "
-            f"names (strings), got {names!r:.200}"
+            f"--val_scenes_file {path} must hold a non-empty JSON list of "
+            f"non-empty scene-name strings, got {names!r:.200}"
         )
     duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
     if duplicates:
@@ -7293,7 +7843,8 @@ def _held_out_set(args, provider, benchmark_provider) -> HeldOut | None:
 
     A benchmark's scenes when one was opened -- they replace --val_scenes_file's
     when both are given -- else the scene list's, on the training ``provider``,
-    which loads them by the replay protocol like any step.
+    which loads them by the replay protocol like any step, when anything will
+    score it (_reads_held_out_list: not at --eval_every 0).
     """
 
     if benchmark_provider is not None:
@@ -7302,7 +7853,7 @@ def _held_out_set(args, provider, benchmark_provider) -> HeldOut | None:
             scene_provider=benchmark_provider,
             benchmark=_benchmark_record(args, benchmark_provider),
         )
-    if args.val_scenes_file:
+    if _reads_held_out_list(args):
         return HeldOut(plans=_val_plans(args), scene_provider=provider, benchmark=None)
     return None
 

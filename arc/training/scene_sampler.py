@@ -269,6 +269,40 @@ def _scenes_hash(scenes: list[dict]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def index_mismatches(index: PoolIndex, names, view_counts=None) -> list[str]:
+    """How a pool as its loader lists it now differs from its index, by scene.
+
+    A scene in one and not the other, a view count that differs (when
+    ``view_counts``, aligned with ``names``, is given), and otherwise a
+    different order. Empty when the index still describes the pool. A re-pack
+    that drops a view keeps the count and the names, so only the view counts
+    show it -- and the sampler draws a scene's cameras from the index's count.
+    """
+
+    indexed = {scene.name: scene.view_count for scene in index.scenes}
+    listed = list(names)
+    present = set(listed)
+    problems = [
+        f"{name}: in the index, not in the pool"
+        for name in indexed
+        if name not in present
+    ]
+    problems += [
+        f"{name}: in the pool, not in the index"
+        for name in listed
+        if name not in indexed
+    ]
+    if view_counts is not None:
+        problems += [
+            f"{name}: index {indexed[name]} views, pool {count}"
+            for name, count in zip(listed, view_counts)
+            if name in indexed and indexed[name] != count
+        ]
+    if not problems and [scene.name for scene in index.scenes] != listed:
+        problems.append("the pool lists the same scenes in another order")
+    return problems
+
+
 def list_pool(pool, *, kind: str) -> dict[str, str]:
     """``{name: path}`` for every scene or clip under ``pool``, in the pool's order.
 
@@ -528,9 +562,9 @@ def _read_pool_index(pool, *, kind: str) -> PoolIndex:
             raise ScenePoolError(
                 f"{path}: scene entry {position} ({scene!r}) is not "
                 + (
-                    '{{"name": <integer string>, "view_count": <int>}}'
+                    '{"name": <integer string>, "view_count": <int>}'
                     if integer_names
-                    else '{{"name": <non-empty string>, "view_count": <int>}}'
+                    else '{"name": <non-empty string>, "view_count": <int>}'
                 )
                 + f"; rebuild it with:\n  {command}"
             ) from None
@@ -992,15 +1026,18 @@ def compare_sampler_against_manifest(records: Iterable[dict], **plan_kwargs) -> 
         if not isinstance(reference, StepPlan):
             inexpressible[reference.cause] = inexpressible.get(reference.cause, 0) + 1
             continue
+        # From the plan, whose fields plan_record has checked, rather than the
+        # row: a planned row's step, scene, views and window are what it read.
+        # No seed: no plan reads one and WINDOW_FIELDS compares none, and the
+        # row's own is unchecked.
         rebuilt = build_record(
-            step=record["step"],
-            data_root=record["data_root"],
-            seq_name=record["seq_name"],
-            views=record["views"],
-            frame_start=record["frame_start"],
-            scene_transform=record.get("scene_transform"),
-            dataset_seed=record.get("dataset_seed"),
-            real_len=record.get("real_len"),
+            step=reference.step,
+            data_root=reference.data_root,
+            seq_name=reference.seq_name,
+            views=reference.cameras,
+            frame_start=reference.frame_start,
+            scene_transform=reference.scene_transform,
+            real_len=reference.real_len,
         )
         sampled = plan_record(rebuilt, **plan_kwargs)
         compared += 1
@@ -1019,6 +1056,21 @@ def compare_sampler_against_manifest(records: Iterable[dict], **plan_kwargs) -> 
 
 
 # ----------------------------------------------------------------- identity ---
+
+
+# Where each field of sampler_identity comes from, for a refused resume to
+# name what to restore: a flag, or the index file a flag points at. A test
+# pins these keys to sampler_identity's own, extra pool included.
+SAMPLER_IDENTITY_SOURCES = {
+    "pool": "--scene_pool",
+    "index_hash": "the pool_index.json the run sampled",
+    "sampler_seed": "--sampler_seed",
+    "view_count_weights": "--view_count_weights",
+    "transform_probability": "--transform_probability",
+    "extra_pool": "--extra_pool",
+    "extra_pool_index_hash": "the extra pool's pool_index.json the run sampled",
+    "extra_pool_weight": "--extra_pool_weight",
+}
 
 
 def sampler_identity(

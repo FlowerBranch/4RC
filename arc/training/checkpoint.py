@@ -1,4 +1,10 @@
-"""Strict patch checkpoints for the temporal-tracking freeze presets."""
+"""Strict patch checkpoints for the temporal-tracking freeze presets.
+
+Every refusal of a patch, or of the base a patch would run on, is a
+``ValueError`` -- a patch file that cannot be read included -- or an
+``OSError`` when the base's files cannot be found or read, so a script can
+report it at its command line.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +30,8 @@ def base_weights_identity(checkpoint_dir) -> str:
     weights re-staged in place. A Hub id is hashed the same way, over the files
     it resolves to in the local Hub cache (downloaded first if missing, as the
     load would download them), so a Hub id and a directory staged from it
-    compare equal. Raises ``FileNotFoundError`` when no weights file is found.
+    compare equal. Raises ``FileNotFoundError`` when no weights file is found,
+    and ``OSError`` when one cannot be read.
     """
 
     directory = Path(checkpoint_dir)
@@ -54,7 +61,10 @@ def base_weights_identity(checkpoint_dir) -> str:
                         allow_patterns=[hub_constants.PYTORCH_WEIGHTS_NAME],
                     )
                 )
-        except (OSError, ValueError) as error:
+        except Exception as error:
+            # Whatever the Hub client raises -- a validation, HTTP, offline or
+            # transport error, whose classes differ between huggingface_hub
+            # versions -- the id resolves to no files to hash.
             raise FileNotFoundError(
                 f"--checkpoint_dir {checkpoint_dir} is not a directory, and the "
                 f"Hub cannot resolve it as a model id: {error}"
@@ -88,13 +98,25 @@ def _trainable_parameters(model) -> dict[str, torch.nn.Parameter]:
 
 
 def _parse_payload(path: str | Path) -> tuple[str, int, bool, str | None, dict]:
-    payload = torch.load(path, map_location="cpu", weights_only=True)
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as error:
+        # A pure read, so whatever torch raises means the file cannot be read
+        # as a patch: a missing or unreadable file (OSError), an empty one
+        # (EOFError), a damaged zip (RuntimeError, EINVAL), a non-zip file or a
+        # corrupted record under the weights-only unpickler (UnpicklingError,
+        # KeyError, IndexError, TypeError, AssertionError, struct.error). None
+        # of them names the file or what it was read as.
+        raise ValueError(
+            f"{path} cannot be read as a temporal-tracking patch: "
+            f"{type(error).__name__}: {error}"
+        ) from error
     if (
         not isinstance(payload, dict)
         or not isinstance(payload.get("freeze_mode"), str)
         or not isinstance(payload.get("state_dict"), dict)
     ):
-        raise RuntimeError(
+        raise ValueError(
             "Not a temporal-tracking patch checkpoint. Patches written before "
             "the freeze_mode field also predate the motion-decoder gradient "
             "fix and are not worth loading; train a new one with "
@@ -110,12 +132,12 @@ def _parse_payload(path: str | Path) -> tuple[str, int, bool, str | None, dict]:
     if refine_iters is None:
         refine_iters = 1
     elif isinstance(refine_iters, bool) or not isinstance(refine_iters, int):
-        raise RuntimeError(
+        raise ValueError(
             "Patch refine_iters must be an integer or absent, got "
             f"{refine_iters!r}"
         )
     elif refine_iters < 1:
-        raise RuntimeError(
+        raise ValueError(
             f"Patch refine_iters must be at least 1, got {refine_iters}"
         )
     # Unlike the flags read_temporal_patch_metadata derives from the key set
@@ -157,13 +179,13 @@ def _parse_payload(path: str | Path) -> tuple[str, int, bool, str | None, dict]:
     if settings is None:
         settings = {}
     elif not isinstance(settings, dict):
-        raise RuntimeError(
+        raise ValueError(
             "Patch settings must be a dict or absent, got "
             f"{type(settings).__name__}"
         )
     merge_synchronized_slots = settings.get("merge_synchronized_slots", False)
     if not isinstance(merge_synchronized_slots, bool):
-        raise RuntimeError(
+        raise ValueError(
             "Patch settings merge_synchronized_slots must be a bool or absent, "
             f"got {merge_synchronized_slots!r}"
         )
@@ -175,7 +197,7 @@ def _parse_payload(path: str | Path) -> tuple[str, int, bool, str | None, dict]:
     # hand-edited or foreign payload.
     base_weights = settings.get("base_weights")
     if base_weights is not None and not isinstance(base_weights, str):
-        raise RuntimeError(
+        raise ValueError(
             "Patch settings base_weights must be a string or absent, got "
             f"{base_weights!r}"
         )
@@ -276,7 +298,7 @@ def load_temporal_tracking_checkpoint(model, path: str | Path) -> None:
             details.append(f"missing keys: {sorted(missing)}")
         if unexpected:
             details.append(f"unexpected keys: {sorted(unexpected)}")
-        raise RuntimeError(
+        raise ValueError(
             "Incompatible temporal-tracking patch; " + "; ".join(details)
         )
 
@@ -284,11 +306,11 @@ def load_temporal_tracking_checkpoint(model, path: str | Path) -> None:
         for name, parameter in parameters.items():
             value = state_dict[name]
             if not isinstance(value, torch.Tensor):
-                raise RuntimeError(
+                raise ValueError(
                     f"Temporal-tracking checkpoint value '{name}' is not a tensor"
                 )
             if value.shape != parameter.shape:
-                raise RuntimeError(
+                raise ValueError(
                     f"Temporal-tracking checkpoint shape mismatch for '{name}': "
                     f"{tuple(value.shape)} versus {tuple(parameter.shape)}"
                 )
@@ -334,6 +356,15 @@ def load_temporal_patch_model(checkpoint_dir, path: str | Path, *, device):
             "feeds no depth maps or camera vectors and the encoder skips a "
             "missing injection silently, so the patch cannot run as trained here"
         )
+    # set_freeze would refuse an unknown mode too, but only after the base is
+    # built: a mode retired since the patch was written, or a damaged header.
+    if metadata["freeze_mode"] not in Arc.FREEZE_MODES:
+        raise ValueError(
+            f"{path} was trained under freeze mode {metadata['freeze_mode']!r}, "
+            f"which this code does not know (it knows {sorted(Arc.FREEZE_MODES)}): "
+            "one retired since the patch was written, or a damaged patch. Run it "
+            "on the commit that wrote it"
+        )
     # After the header-only refusal above: the hash reads the whole weights
     # file, a few seconds for the released 6 GB, which the load below then
     # reads back from the page cache.
@@ -349,9 +380,9 @@ def load_temporal_patch_model(checkpoint_dir, path: str | Path, *, device):
             raise ValueError(
                 f"{path} was trained against base weights "
                 f"{metadata['base_weights']}, but {checkpoint_dir} holds "
-                f"{loading}. The patch carries only the trained tensors, so on "
-                "another base it does not run as trained; pass the base it "
-                "trained against"
+                f"{loading} (a hash of its config.json and weights file). The "
+                "patch carries only the trained tensors, so on another base it "
+                "does not run as trained; pass the base it trained against"
             )
     construction = (
         {}

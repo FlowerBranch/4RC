@@ -265,7 +265,7 @@ def build_optimizer(
     embedding_lr: float | None = None,
     encoder_lr: float | None = None,
     geometry_lr: float | None = None,
-) -> tuple[torch.optim.AdamW, dict[str, float], list]:
+) -> tuple[torch.optim.AdamW, dict[str, float | None], list]:
     """AdamW over named parameter groups with per-group learning rates.
 
     The embedding gets its own group so its rate is a free knob, and unfrozen
@@ -372,7 +372,9 @@ def build_optimizer(
     return optimizer, learning_rates, encoder_parameters
 
 
-def learning_rates_in_effect(learning_rates: dict, base_learning_rates) -> dict:
+def learning_rates_in_effect(
+    learning_rates: dict[str, float | None], base_learning_rates
+) -> dict[str, float | None]:
     """``build_optimizer``'s named rates, each built group's set to the rate in effect.
 
     ``base_learning_rates`` lists one base rate per optimizer group, in group

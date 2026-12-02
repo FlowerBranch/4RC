@@ -128,17 +128,21 @@ def track_metric_error(
     target: torch.Tensor,
     mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Mean L2 residual in metres.
+    """Mean L2 residual in metres, without a graph.
 
     A diagnostic rather than a training signal, but it is reported beside the
-    terms and shares their masking convention, so it lives with them.
+    terms and shares their masking convention, so it lives with them. Nothing
+    differentiates it, so it is computed under no_grad: a graph here would
+    hold the masked residual and its norms for as long as the caller holds
+    the result, for nothing.
     """
 
     _validate_position_inputs(predicted, target, mask, 1.0)
-    metric_error = torch.linalg.vector_norm(
-        predicted[mask] - target[mask],
-        dim=-1,
-    ).mean()
+    with torch.no_grad():
+        metric_error = torch.linalg.vector_norm(
+            predicted[mask] - target[mask],
+            dim=-1,
+        ).mean()
     if not torch.isfinite(metric_error):
         raise FloatingPointError("Track metric error produced NaN or Inf")
     return metric_error

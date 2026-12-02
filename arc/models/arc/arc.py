@@ -51,6 +51,8 @@ class Arc(
     # the training point loss (--point_weight). reconstruct keeps their graph
     # under these; every other temporal preset runs them under no_grad.
     GEOMETRY_FREEZE_MODES = ("temporal_tracking_global_attention_geometry",)
+    # Every mode set_freeze accepts: the temporal presets, and none.
+    FREEZE_MODES = ("none", *TEMPORAL_FREEZE_MODES)
     # State-dict keys, unlike the view-dict keys TIME_INDEX_KEY, DEPTH_KEY and
     # CAMERA_VECTOR_KEY above, defined once here for the modules that look
     # them up: the time-index table, the weight standing for each of the two
@@ -500,10 +502,9 @@ class Arc(
         ]
 
     def set_freeze(self, freeze, *, depth_input=False, camera_input=False, refine=False):
-        supported_modes = {"none", *self.TEMPORAL_FREEZE_MODES}
-        if freeze not in supported_modes:
+        if freeze not in self.FREEZE_MODES:
             raise ValueError(
-                f"Unknown freeze mode '{freeze}'. Expected one of {sorted(supported_modes)}"
+                f"Unknown freeze mode '{freeze}'. Expected one of {sorted(self.FREEZE_MODES)}"
             )
 
         # The block set is resolved here, before the first requires_grad_

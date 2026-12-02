@@ -209,6 +209,22 @@ def resolve_anchor_slots(slots, plan, *, adaptive: bool) -> tuple[tuple[int, int
     return tuple(anchors)
 
 
+def _stale_index_message(data_root: str, problems: list[str], kind: str) -> str:
+    """The refusal for a pool its index no longer describes: what differs, up to
+    eight scenes, and the command that rebuilds the index."""
+
+    from arc.training.scene_sampler import index_build_command
+
+    shown = "; ".join(problems[:8])
+    more = f"; and {len(problems) - 8} more" if len(problems) > 8 else ""
+    return (
+        f"the pool at {data_root!r} no longer matches its pool_index.json: "
+        f"{shown}{more}. A re-pack changed it; rebuild the index with "
+        f"{index_build_command(data_root, kind=kind)} -- a rebuilt index is a new "
+        "stream, which a --resume refuses"
+    )
+
+
 class MVTrackerSceneProvider:
     """``StepPlan -> DumpedKubricScene``, by replaying a manifest record.
 
@@ -308,8 +324,9 @@ class MVTrackerSceneProvider:
         training config this provider never has -- is refused there rather than
         at the first scene. Raises ``SceneProviderError`` when MVTracker is not
         importable or its parser refuses the name: by ``assert`` (a bare one
-        for a ``-training`` name, hence the fallback text), or by ``float``'s
-        ``ValueError`` for a malformed noise value such as ``-noise1.2.3cm``.
+        for a ``-training`` name, which the message then explains), or by
+        ``float``'s ``ValueError`` for a malformed noise value such as
+        ``-noise1.2.3cm``.
         """
 
         if self._loader_kwargs is None:
@@ -324,9 +341,22 @@ class MVTrackerSceneProvider:
                     just_return_kwargs=True,
                 )
             except (AssertionError, ValueError) as error:
+                reason = str(error) or "its parser refused it without a reason"
+                if not str(error) and "-training" in self.dataset_name:
+                    # The bare assert of a training name: it needs a training
+                    # config (and a fabric) from_name only ever gets in
+                    # MVTracker's own training run.
+                    evaluation = self.dataset_name.replace(
+                        "-overfit-on-training", ""
+                    ).replace("-training", "")
+                    reason = (
+                        "a -training or -overfit-on-training name needs "
+                        "MVTracker's training config, which a replay never "
+                        f"has; pass the evaluation name, {evaluation!r}"
+                    )
                 raise SceneProviderError(
                     f"--dataset_name {self.dataset_name!r} is not a name MVTracker's "
-                    f"Kubric loader can parse: {str(error) or 'its parser refused it'}"
+                    f"Kubric loader can parse: {reason}"
                 ) from error
         return dict(self._loader_kwargs)
 
@@ -344,6 +374,37 @@ class MVTrackerSceneProvider:
             raise SceneProviderError(
                 f"scene(s) {missing} are not in the pool at {data_root!r} "
                 f"({len(held)} scenes)"
+            )
+
+    def check_pool_index(self, data_root: str, index) -> None:
+        """Refuse a pool whose scenes or view counts differ from its index.
+
+        The sampler draws each step's scene and cameras from the index, and a
+        re-pack that drops a view from a scene keeps the scene count, the one
+        thing a step checks: a later step drawing the lost camera then dies in
+        an error the loop does not absorb, at the same step on every resume.
+        main() calls this before the model load, in pool mode; the dataset it
+        builds is the one the steps load from (cached per data_root).
+        """
+
+        from arc.training.scene_sampler import KUBRIC_POOL, index_mismatches
+
+        dataset = self._dataset(data_root, None)
+        counts = getattr(dataset, "seq_view_counts", None)
+        if counts is None:
+            raise SceneProviderError(
+                "MVTracker's loader in this environment lists no seq_view_counts, "
+                "so the pool cannot be checked against its index; the mvtracker "
+                "checkout predates the pinned commit"
+            )
+        problems = index_mismatches(
+            index,
+            list(getattr(dataset, "seq_names", [])),
+            [int(count) for count in counts],
+        )
+        if problems:
+            raise SceneProviderError(
+                _stale_index_message(data_root, problems, KUBRIC_POOL)
             )
 
     def _dataset(self, data_root: str, real_len: int | None):
@@ -452,33 +513,20 @@ class MVTrackerSceneProvider:
             # Unlike the augmentations there is no draw here and nothing
             # unrecordable: it is a value nobody chose, so it is simply set.
             #
-            # KNOWN GAP: nothing verifies 24 is still what the paired run uses.
-            # Upstream's own 1000 default is pinned by no test either -- it was
-            # last read at kubric_multiview_dataset.py:212 on MVTracker 4002795 --
-            # and pinning it would catch the loader changing, not the run's
-            # config moving. Do NOT close this
-            # by asserting `configs/train.yaml`'s value -- that reads as coverage
-            # while checking one of two sources, and the other is live:
-            # train_curve.sbatch already overrides `datasets.train.traj_per_sample`
-            # from the command line, so a `kubric_max_depth` override alongside it
-            # would pass such a test unnoticed. The instrument that actually works
-            # is the paired run's own RESOLVED config: hydra writes it to
-            # `.hydra/config.yaml` under `experiment_path`, which is the manifest's
-            # own directory, so it records what THAT manifest was drawn under,
-            # overrides included, and needs no sibling checkout. It would answer
-            # the same question for every other assumption this replay makes.
-            # Confirmed present at `experiment_path`/.hydra/ (config.yaml,
-            # hydra.yaml, overrides.yaml -- the last a direct record of what the
-            # job passed). Unbuilt because it is a larger change than this round,
-            # not because it is unverified.
-            #
-            # That config for run 19739167 reads `kubric_max_depth: 24`, so this
-            # value is checked against the paired run's OWN resolved config and
-            # not merely against a checkout of `train.yaml`. The same file also
-            # confirms the `camera_params_noise: false` and
-            # `variable_depth_type: false` that the rest of this override set
-            # depends on -- which is exactly the leverage that makes building the
-            # check worth someone's afternoon.
+            # Checked against the paired run itself: main() reads the run's
+            # RESOLVED hydra config, .hydra/config.yaml in its experiment_path
+            # (the manifest's own directory), overrides included, and refuses a
+            # --kubric_max_depth other than its datasets.train.kubric_max_depth
+            # before the plan (_check_paired_run_config). Not train.yaml's
+            # value: the job overrides keys on its command line, and the
+            # resolved config is the one record of what the manifest was drawn
+            # under. Upstream's own 1000 default is pinned by no test -- it
+            # was last read at kubric_multiview_dataset.py:212 on MVTracker
+            # 4002795 -- and pinning it would catch the loader changing, not the
+            # run's config moving. For run 19739167 the config reads
+            # `kubric_max_depth: 24`, and `camera_params_noise: false` and
+            # `variable_depth_type: false`, which the rest of this override set
+            # depends on; the same check warns when either is on.
             "max_depth": self.max_depth,
         }
 
@@ -725,13 +773,12 @@ class DumpClipSceneProvider:
         self.input_camera_vectors = input_camera_vectors
         self._listings: dict[str, dict[str, str]] = {}
 
-    def clip_path(self, plan) -> str:
-        """Where ``plan``'s clip is, from the pool's listing, checked against ``real_len``."""
+    def _listing(self, root: str) -> dict[str, str]:
+        """The clip pool at ``root``, listed once and cached."""
 
         from arc.training.dump_clip import CLIP_POOL_KIND
         from arc.training.scene_sampler import ScenePoolError, list_pool
 
-        root = plan.data_root
         listing = self._listings.get(root)
         if listing is None:
             try:
@@ -739,6 +786,30 @@ class DumpClipSceneProvider:
             except ScenePoolError as error:
                 raise SceneProviderError(f"the clip pool at {root!r} cannot be listed: {error}") from error
             self._listings[root] = listing
+        return listing
+
+    def check_pool_index(self, data_root: str, index) -> None:
+        """Refuse a clip pool whose clips differ from its index, by name.
+
+        Called by main() before the model load. Each clip's view count stays
+        checked where it is read, at its load, where a mismatch is a skipped
+        step: checking it here would open every clip's metadata on every launch.
+        """
+
+        from arc.training.dump_clip import CLIP_POOL_KIND
+        from arc.training.scene_sampler import index_mismatches
+
+        problems = index_mismatches(index, list(self._listing(data_root)))
+        if problems:
+            raise SceneProviderError(
+                _stale_index_message(data_root, problems, CLIP_POOL_KIND)
+            )
+
+    def clip_path(self, plan) -> str:
+        """Where ``plan``'s clip is, from the pool's listing, checked against ``real_len``."""
+
+        root = plan.data_root
+        listing = self._listing(root)
         if plan.real_len is not None and len(listing) != plan.real_len:
             raise SceneProviderError(
                 f"the clip pool at {root!r} holds {len(listing)} clips but the plan "

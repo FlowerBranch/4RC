@@ -1661,19 +1661,34 @@ def _toy_run(output_dir, args, freeze):
 
 @pytest.mark.parametrize("trained, resumed", [(_GEOMETRY, _GLOBAL), (_GLOBAL, _GEOMETRY)])
 def test_the_patch_loader_refuses_a_resume_across_the_geometry_preset(tmp_path, trained, resumed):
-    """The freeze mode is no resume setting: the patch loader refuses it
-    against the payload's own field before any state is restored. Reached
-    here with every setting equal, so the mode is the only difference."""
+    """The freeze mode is no resume setting: the resume checks refuse it
+    against the payload's own field, by flag, before any state is restored --
+    and main() runs them before the model load. Reached here with every
+    setting equal, so the mode is the only difference."""
 
     train_cli._STOP_REQUESTED.clear()
-    _toy_run(tmp_path / "a", _loop_args(tmp_path, num_steps=4, point_weight=0.5), trained)
+    _toy_run(
+        tmp_path / "a",
+        _loop_args(tmp_path, num_steps=4, point_weight=0.5, freeze_mode=trained),
+        trained,
+    )
     checkpoint = tmp_path / "a" / "train_state.pt"
     assert checkpoint.is_file()
 
-    with pytest.raises(ValueError, match=f"trained under freeze mode '{trained}'"):
+    with pytest.raises(
+        RuntimeError,
+        match=f"trained under --freeze_mode {trained} but this invocation has "
+        f"--freeze_mode {resumed}",
+    ):
         _toy_run(
             tmp_path / "b",
-            _loop_args(tmp_path, num_steps=4, point_weight=0.5, resume=str(checkpoint)),
+            _loop_args(
+                tmp_path,
+                num_steps=4,
+                point_weight=0.5,
+                freeze_mode=resumed,
+                resume=str(checkpoint),
+            ),
             resumed,
         )
 

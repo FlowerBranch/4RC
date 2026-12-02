@@ -55,6 +55,7 @@ from arc.training.scene_sampler import (
     compare_sampler_against_manifest,
     draw_scenes,
     format_view_count_weights,
+    index_mismatches,
     parse_view_count_weights,
     plan_pool,
     read_pool_index,
@@ -585,6 +586,29 @@ def test_sampler_identity_is_plain_types_from_the_index():
 # ------------------------------------------------------------ the index ---
 
 
+def test_the_index_mismatches_name_every_scene_that_differs():
+    """A re-pack that drops a view keeps the names and the count, so only the
+    view counts show it; a scene gained or lost shows by name, and the same
+    scenes in another order say so."""
+
+    index = PoolIndex(
+        scenes=(PoolScene("0001", 4), PoolScene("0002", 6), PoolScene("0003", 2)),
+        content_hash="x",
+    )
+    assert index_mismatches(index, ["0001", "0002", "0003"], [4, 6, 2]) == []
+    assert index_mismatches(index, ["0001", "0002", "0003"]) == []
+    assert index_mismatches(index, ["0001", "0002", "0003"], [4, 5, 2]) == [
+        "0002: index 6 views, pool 5"
+    ]
+    assert index_mismatches(index, ["0001", "0003", "0004"], [4, 2, 3]) == [
+        "0002: in the index, not in the pool",
+        "0004: in the pool, not in the index",
+    ]
+    assert index_mismatches(index, ["0002", "0001", "0003"], [6, 4, 2]) == [
+        "the pool lists the same scenes in another order"
+    ]
+
+
 def test_build_pool_index_lists_what_the_loader_lists(tmp_path, capsys):
     pool = write_pool(
         tmp_path / "pool",
@@ -661,6 +685,18 @@ def test_read_pool_index_refuses_a_missing_edited_or_foreign_index(tmp_path):
     path.write_text(json.dumps(unsorted))
     with pytest.raises(ScenePoolError, match="loader's order"):
         read_pool_index(pool)
+
+    # A malformed entry names the shape it should have, braces and all.
+    broken = dict(
+        document,
+        scenes=[dict(document["scenes"][0], view_count="x"), *document["scenes"][1:]],
+    )
+    broken["content_hash"] = scene_sampler._scenes_hash(broken["scenes"])
+    path.write_text(json.dumps(broken))
+    with pytest.raises(ScenePoolError) as excinfo:
+        read_pool_index(pool)
+    assert '{"name": <integer string>, "view_count": <int>}' in str(excinfo.value)
+    assert "{{" not in str(excinfo.value)
 
 
 # ------------------------------------------------------------------- cli ---
@@ -781,6 +817,44 @@ def test_a_manifest_plan_gains_exactly_the_scene_source_key(tmp_path, monkeypatc
     }
     assert summary["scene_source"] == {"kind": "manifest", "manifest": str(manifest)}
     assert summary["planned_steps"] == 3
+
+
+def test_a_write_the_cli_cannot_make_ends_at_the_command_line(
+    tmp_path, monkeypatch, capsys
+):
+    """The plan report into a directory that does not exist, and an index
+    into a pool this user cannot write, end with the parser's exit code and
+    the path -- not a traceback after the plan was already printed."""
+
+    pool = write_pool(tmp_path / "pool", {"0001": 2, "0002": 3})
+    monkeypatch.setattr(
+        sys, "argv", ["train_temporal_tracking.py", "--scene_pool", str(pool), "--build_pool_index"]
+    )
+    pool.chmod(0o555)
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            train_cli.main()
+    finally:
+        pool.chmod(0o755)
+    assert excinfo.value.code == 2
+    assert f"cannot write the pool index into {pool}" in capsys.readouterr().err
+
+    train_cli.main()
+    missing = tmp_path / "missing" / "plan.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_temporal_tracking.py",
+            "--scene_pool", str(pool),
+            "--num_steps", "4", "--warmup_steps", "1",
+            "--plan_only", "--json_out", str(missing),
+        ],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        train_cli.main()
+    assert excinfo.value.code == 2
+    assert f"--json_out {missing} cannot be written" in capsys.readouterr().err
 
 
 def test_the_pool_cli_end_to_end_reads_only_the_index(tmp_path, monkeypatch, capsys):

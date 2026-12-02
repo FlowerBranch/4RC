@@ -841,6 +841,83 @@ def test_a_non_finite_carry_pixel_reads_as_zero_displacement(merge):
     )
 
 
+def _read_features(refiner):
+    """Record what read_proj receives: per patch, [corr, dx, dy, dz] for
+    each of the k neighbours, nearest first."""
+
+    seen = []
+    refiner.read_proj.register_forward_hook(
+        lambda module, inputs, output: seen.append(inputs[0].detach().clone())
+    )
+    return seen
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_non_finite_anchor_point_reads_no_neighbour(value):
+    """The depth head's exp can overflow at a pixel no loss reads, and the
+    cloud is built from that depth. A non-finite point at the ANCHOR slot
+    makes that patch's estimate non-finite, and before this rule its
+    distance row and offsets were NaN, and through read_proj (0 * NaN is
+    NaN, zero init included) every token of the pass. Now that patch reads
+    nothing -- its whole read is exactly zero in every row -- the output is
+    finite at zero init and with both output layers filled, and every other
+    patch still reads."""
+
+    tokens, images, key_xyz = _refinement_case()
+    slots, patches, width = tokens.shape[1], tokens.shape[2] - 2, tokens.shape[-1]
+    height, image_width = images.shape[-2:]
+    poisoned = key_xyz.clone()
+    poisoned[0, 1, 5] = value
+    previous = torch.zeros(1, slots, height, image_width, 3)
+    query_patches = tokens[:, 1:2, 2:].expand(1, slots, patches, width).contiguous()
+
+    for filled in (False, True):
+        refiner = TrackRefiner(width, _PATCH)
+        if filled:
+            _square_fill(refiner.read_proj.weight)
+            _square_fill(refiner.field_embed.weight)
+        seen = _read_features(refiner)
+        term = refiner(
+            query_patches, tokens[:, :, 2:], _refinement(poisoned, 1, previous),
+            views_per_time=1, merge=False,
+        )
+        assert torch.isfinite(term).all()
+        (features,) = seen
+        assert torch.count_nonzero(features[:, 5]) == 0
+        assert torch.count_nonzero(features[:, 4]) > 0
+
+
+def test_a_non_finite_key_is_read_as_nothing_when_a_row_has_only_k_keys():
+    """With exactly k keys per row -- the 4x4 grids of the fixture scenes --
+    a non-finite key cannot be outranked and is selected. It ranks last, and
+    its neighbour entry (correlation and offset) is exactly zero for every
+    patch of that row, while its other entries and the other rows read on."""
+
+    tokens, images, key_xyz = _refinement_case(grid=(2, 8))
+    slots, patches, width = tokens.shape[1], tokens.shape[2] - 2, tokens.shape[-1]
+    assert patches == REFINER_NEIGHBOURS
+    height, image_width = images.shape[-2:]
+    poisoned = key_xyz.clone()
+    poisoned[0, 3, 7] = float("nan")
+    previous = torch.zeros(1, slots, height, image_width, 3)
+    query_patches = tokens[:, 0:1, 2:].expand(1, slots, patches, width).contiguous()
+    refiner = TrackRefiner(width, _PATCH)
+    _square_fill(refiner.read_proj.weight)
+    seen = _read_features(refiner)
+
+    term = refiner(
+        query_patches, tokens[:, :, 2:], _refinement(poisoned, 0, previous),
+        views_per_time=1, merge=False,
+    )
+
+    assert torch.isfinite(term).all()
+    (features,) = seen
+    per_neighbour = features.view(slots, patches, REFINER_NEIGHBOURS, 4)
+    assert torch.count_nonzero(per_neighbour[3, :, -1]) == 0
+    assert torch.count_nonzero(per_neighbour[3, :, :-1, 1:]) > 0
+    assert torch.count_nonzero(per_neighbour[2, :, -1]) > 0
+
+
 def test_the_correlation_carries_gradient_into_the_tokens():
     """The correlation is trained THROUGH, not only read. With the field path
     at zero (a zero carry, field_embed at its zero init) and read_proj
@@ -2289,7 +2366,7 @@ def test_write_checkpoint_records_the_iteration_count_beside_the_refiner(tmp_pat
         restored.motion_decoder.refiner.read_proj.weight,
         model.motion_decoder.refiner.read_proj.weight,
     )
-    with pytest.raises(RuntimeError, match="unexpected keys"):
+    with pytest.raises(ValueError, match="unexpected keys"):
         load_temporal_tracking_checkpoint(_TinyHubArc(freeze="temporal_tracking"), checkpoint)
 
     single = _TinyHubArc(freeze="temporal_tracking")
@@ -2474,6 +2551,57 @@ def test_train_step_and_the_eval_drive_the_real_refiner_end_to_end(tmp_path, mon
     assert single.iteration_losses is None
     assert torch.count_nonzero(dict(plain.named_parameters())["motion_decoder.refiner.read_proj.weight"]) == 0
     assert evaluate(plain, "single")["per_scene"][0]["iteration_position_losses"] is None
+
+
+class _NonFiniteDepthHead(_UnitDepthHead):
+    """The unit depth with one non-finite pixel: the exp overflow the depth
+    head can produce where no loss reads it."""
+
+    def __init__(self, slot, pixel):
+        super().__init__()
+        self.slot, self.pixel = slot, pixel
+
+    def forward(self, feats, H, W, patch_start_idx):
+        depth = super().forward(feats, H, W, patch_start_idx)["depth"].clone()
+        depth[:, self.slot, self.pixel[0], self.pixel[1]] = float("inf")
+        return {"depth": depth}
+
+
+def test_a_non_finite_cloud_point_does_not_end_a_refining_step(monkeypatch):
+    """At the live configuration -- K = 2, two anchors, the real refiner, the
+    real train_step -- an infinite depth at a patch centre of the primary
+    anchor's slot that no correspondence reads. The Sim(3) fit and the loss
+    skip that pixel already; the refiner read it into the anchor estimate and
+    the cloud, made the whole pass non-finite, and the loss then refused the
+    step at its supervised pixels. Now that patch reads nothing and the step
+    trains, every pass finite."""
+
+    from arc.training import build_anchor_correspondences
+
+    scene = _step_scene(
+        monkeypatch, query_anchors=((0, 0), (1, 0)), invisible=((0, 0, 2),)
+    )
+    height, width = scene.views[0]["img"].shape[-2:]
+    correspondences, _ = build_anchor_correspondences(scene)
+    read = {
+        (int(row), int(column))
+        for row, column in zip(correspondences.rows, correspondences.columns)
+    }
+    centre = next(
+        (y, x)
+        for y in range(_PATCH // 2, height, _PATCH)
+        for x in range(_PATCH // 2, width, _PATCH)
+        if (y, x) not in read
+    )
+    model = _real_refiner_shell()
+    model.head = _NonFiniteDepthHead(slot=0, pixel=centre)
+    model.set_freeze("temporal_tracking", refine=True)
+
+    outcome = _refine_step(model, scene, refine_iters=2, refine_gamma=0.5)
+
+    assert len(outcome.iteration_losses) == 2
+    assert all(math.isfinite(value) for value in outcome.iteration_losses)
+    assert math.isfinite(outcome.loss)
 
 
 # ------------------------------------------------------------ the eval ---

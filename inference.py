@@ -191,8 +191,9 @@ def build_arg_parser():
             "camera here, so --time_indices that repeat a time are refused. A "
             "patch trained with --depth_input or --camera_input is refused: this "
             "script feeds neither input. So is one on a --checkpoint_dir other "
-            "than the base it trained against, compared by a hash of the "
-            "weights; one written before the trainer stored that hash loads "
+            "than the base it trained against, compared by a hash of its "
+            "config.json and weights file; one written before the trainer "
+            "stored that hash loads "
             "with a warning. Without it the time embedding stays "
             "zero-initialized and --time_indices has no effect on the output."
         ),
@@ -235,9 +236,16 @@ def main():
         # bound-checked after the load, below, against that table: checking it
         # first would read train_state.pt a third time -- it carries the
         # optimizer state, several GB -- only to speed up an error path.
-        model, forward_kwargs = load_temporal_patch_model(
-            args.checkpoint_dir, args.temporal_patch, device=device
-        )
+        # Every refusal of the patch, or of the base it would run on, ends at
+        # the command line: the header's and the base's before the base is
+        # built, the strict load's (a key set or shape the base does not
+        # match) after it.
+        try:
+            model, forward_kwargs = load_temporal_patch_model(
+                args.checkpoint_dir, args.temporal_patch, device=device
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     else:
         # Bound-check against the table size before paying for the ~1B-param
         # checkpoint load. The post-load check below still runs, because a
