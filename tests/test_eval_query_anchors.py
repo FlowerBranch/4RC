@@ -572,7 +572,8 @@ def test_forward_a_fields_are_gone_before_forward_b_allocates(tmp_path, monkeypa
 
 
 class _OverflowingArc(_SlotRecordingArc):
-    """Confidence +inf, as `expp1` overflows in BF16, for one query slot."""
+    """Confidence +inf, as `expp1` overflows above a float32 logit of about 88.7,
+    for one query slot."""
 
     def __init__(self, *args, overflowing_slot, **kwargs):
         super().__init__(*args, **kwargs)

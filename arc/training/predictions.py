@@ -236,9 +236,10 @@ def _occluded_from_confidence(conf: np.ndarray, tau: np.float32) -> np.ndarray:
     The negation of the visible side rather than ``conf < tau`` so a NaN confidence
     lands **occluded**; on finite confidence the two are identical, tie included
     (``conf == tau`` is visible).  ``expp1`` is ``1 + exp(x)`` and overflows to
-    ``+inf`` in BF16, and an infinite confidence is a real, enormous one -- it
-    stays visible.  A NaN is the absence of a call, and crediting it as a confident
-    visible call would manufacture a positive.
+    ``+inf`` in the head's float32 above a logit of about 88.7, and an infinite
+    confidence is a real, enormous one -- it stays visible.  A NaN is the absence
+    of a call, and crediting it as a confident visible call would manufacture a
+    positive.
     """
 
     return ~(conf >= tau)

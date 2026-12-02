@@ -405,6 +405,40 @@ def test_build_optimizer_covers_every_trainable_parameter_in_every_preset(freeze
         assert learning_rates["encoder_blocks"] == pytest.approx(1e-6)
 
 
+@pytest.mark.parametrize(
+    "freeze_mode",
+    [
+        "temporal_tracking",
+        "temporal_tracking_global_attention",
+        "temporal_tracking_global_attention_geometry",
+    ],
+)
+def test_the_rates_in_effect_name_each_built_group_in_optimizer_order(freeze_mode):
+    """What run_summary.json reports: each built group's base rate, under the
+    name build_optimizer gave it. Every group gets a distinct rate, from the
+    flags and again as a checkpoint's stand-in, so a shifted or permuted mapping
+    is a wrong number; a group the preset does not build stays None."""
+
+    model = _meta_arc(freeze_mode)
+    optimizer, learning_rates, _ = runtime.build_optimizer(
+        model, lr=1e-5, embedding_lr=2e-5, encoder_lr=3e-6, geometry_lr=4e-6
+    )
+    base = [float(group["lr"]) for group in optimizer.param_groups]
+    assert runtime.learning_rates_in_effect(learning_rates, base) == learning_rates
+
+    stored = [rate * 7 for rate in base]
+    in_effect = runtime.learning_rates_in_effect(learning_rates, stored)
+    assert list(in_effect) == list(learning_rates)
+    for name, rate in learning_rates.items():
+        if rate is None:
+            assert in_effect[name] is None
+        else:
+            assert in_effect[name] == pytest.approx(rate * 7)
+
+    with pytest.raises(ValueError, match="different group layout"):
+        runtime.learning_rates_in_effect(learning_rates, base[:-1])
+
+
 def test_build_optimizer_takes_scalars_so_a_second_parser_can_call_it():
     """The reason it stopped taking a Namespace.
 

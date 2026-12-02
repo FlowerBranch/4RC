@@ -280,10 +280,14 @@ def build_optimizer(
 
     Mode-agnostic by construction: the groups are selected by ``requires_grad``
     and the embedding's name, never by the freeze mode, so a preset that unfreezes
-    a different block set needs no change here.  A group with no parameter is
-    left out, so every preset that trains no geometry head builds exactly the
-    groups it built before that group existed.  A test drives all three presets
-    against this rather than leaving it as a claim.
+    a different block set needs no change here.  An encoder-block or geometry
+    group with no parameter is left out, so every preset that trains no geometry
+    head builds exactly the groups it built before that group existed.  A test
+    drives all three presets against this rather than leaving it as a claim.
+
+    The returned rates name all four groups, ``None`` for one left out, and
+    list the built ones in the optimizer's group order, which is what
+    :func:`learning_rates_in_effect` reads them by.
     """
 
     embedding_parameters = [
@@ -368,11 +372,36 @@ def build_optimizer(
     return optimizer, learning_rates, encoder_parameters
 
 
-def tracking_only(raw_predictions: dict, keep_confidence: bool = False) -> dict:
-    """Drop unused reconstruction branches promptly to reduce retained memory.
+def learning_rates_in_effect(learning_rates: dict, base_learning_rates) -> dict:
+    """``build_optimizer``'s named rates, each built group's set to the rate in effect.
 
-    ``conf_track_multi`` is kept only when the confidence term needs it, so a
-    position-only run retains exactly what it retained before.
+    ``base_learning_rates`` lists one base rate per optimizer group, in group
+    order -- on a ``--resume`` the checkpoint's, which win over the flags -- and
+    the built groups are the names ``learning_rates`` does not map to ``None``,
+    in the same order.  So the result is what the run trained under, in the
+    shape the flags' rates were reported in.
+    """
+
+    built = [name for name, rate in learning_rates.items() if rate is not None]
+    if len(built) != len(base_learning_rates):
+        raise ValueError(
+            f"{len(base_learning_rates)} base rates for the {len(built)} built "
+            f"groups {built}; the optimizer was built with a different group layout"
+        )
+    return {
+        **learning_rates,
+        **{name: float(rate) for name, rate in zip(built, base_learning_rates)},
+    }
+
+
+def tracking_only(raw_predictions: dict, keep_confidence: bool = False) -> dict:
+    """The loss's view of one head pass: ``track_multi`` and ``track_query_idx``.
+
+    ``conf_track_multi`` is kept only when the confidence term reads it.
+    ``train_step`` rebinds its own dict to the result before the pass's
+    backward, so at weight 0 the channel's never-backwarded graph is released
+    there instead of holding the track head's checkpoints through the backward.
+    The held-out eval calls this under ``no_grad``, where no graph is held.
     """
 
     kept = {

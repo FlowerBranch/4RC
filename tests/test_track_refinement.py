@@ -1680,6 +1680,108 @@ def _hand_passes(model, scene, offsets, **overrides):
     return references
 
 
+class _Marker:
+    __slots__ = ("__weakref__",)
+
+
+class _HoldsMarker(torch.autograd.Function):
+    """Identity whose node keeps ``marker`` alive for as long as the node lives."""
+
+    @staticmethod
+    def forward(ctx, tensor, marker):
+        ctx.marker = marker
+        return tensor.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+class _ReportsAtBackward(torch.autograd.Function):
+    """Identity whose backward calls ``report`` when the gradient arrives."""
+
+    @staticmethod
+    def forward(ctx, tensor, report):
+        ctx.report = report
+        return tensor.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        ctx.report()
+        return grad, None
+
+
+class _ConfidenceGraphArc(_RefiningFakeArc):
+    """_RefiningFakeArc whose confidence channel carries a graph, as the real
+    head's does.
+
+    The real channel is split off the track head's final conv inside its
+    per-row checkpoints, so its nodes hold those checkpoints -- and the
+    motion-decoder outputs they recompute from -- for as long as anything holds
+    the channel (test_dpt_head_checkpointing measures that on the real head).
+    Here the channel's node holds a marker instead, and an identity on the track
+    records, when a head pass's backward reaches the track, whether that pass's
+    marker was still alive.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.alive_at_backward = []
+
+    def track_for_query(self, feats, images, query_idx, views_per_time=1, merge=False, **kwargs):
+        track, confidence = super().track_for_query(
+            feats, images, query_idx, views_per_time, merge, **kwargs
+        )
+        marker = _Marker()
+        held = weakref.ref(marker)
+        # On the graph through the taps, like the real channel through the
+        # trunk it shares with the track.
+        confidence = _HoldsMarker.apply(confidence + 0.0 * feats[0], marker)
+        track = _ReportsAtBackward.apply(
+            track, lambda: self.alive_at_backward.append(held() is not None)
+        )
+        return track, confidence
+
+
+@pytest.mark.parametrize("refine_iters", [1, 2])
+@pytest.mark.parametrize("query_anchors", [((0, 0),), ((0, 0), (1, 0))])
+@pytest.mark.parametrize(
+    "confidence_weight, confidence_alpha, alive", [(0.0, None, False), (0.25, 3.0, True)]
+)
+def test_every_head_pass_drops_the_confidence_graph_before_its_backward(
+    monkeypatch, refine_iters, query_anchors, confidence_weight, confidence_alpha, alive
+):
+    """At --confidence_weight 0 nothing backwards conf_track_multi, so, held
+    anywhere, it kept the track head's per-row checkpoints, and about 1.07 GiB
+    of motion-decoder outputs, alive through that head pass's backward -- and,
+    on the step without a cut (one anchor at K=1, the cluster default), through
+    the encoder's backward as well. Every pass must drop it before backwarding,
+    so there is one entry per anchor and pass. At a nonzero weight the loss
+    reads the channel, so it is alive when the gradient reaches the track,
+    which also shows the weakref check can see a live one. The stats read the
+    channel before the drop."""
+
+    scene = _step_scene(monkeypatch, query_anchors=query_anchors, invisible=((0, 0, 2),))
+    height, width = scene.views[0]["img"].shape[-2:]
+    torch.manual_seed(0)
+    model = _ConfidenceGraphArc(scene.num_observations, height, width)
+    cuts = _spy_on_cut(monkeypatch)
+
+    outcome = _refine_step(
+        model,
+        scene,
+        refine_iters=refine_iters,
+        refine_gamma=0.5,
+        confidence_weight=confidence_weight,
+        confidence_alpha=confidence_alpha,
+    )
+
+    no_cut = len(query_anchors) == 1 and refine_iters == 1
+    assert cuts == ([] if no_cut else [True])
+    assert model.alive_at_backward == [alive] * (len(query_anchors) * refine_iters)
+    assert outcome.confidence is not None
+
+
 def test_train_step_backwards_each_pass_under_its_discount(monkeypatch):
     """--refine_iters 4 --refine_gamma 0.5 -- the count the live arms are
     recommended to run, and a discount whose four weights (1/32, 1/16, 1/8,

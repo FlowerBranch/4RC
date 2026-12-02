@@ -1110,7 +1110,8 @@ def test_the_resolved_alpha_anchors_the_reported_relative_grid(dumped_scene):
 
 
 def test_nonfinite_confidence_samples_are_dropped_and_counted(dumped_scene):
-    """`expp1` overflows to inf in BF16, so filtering is right -- but never silent."""
+    """`expp1` overflows to inf above a float32 logit of about 88.7, so filtering is
+    right -- but never silent."""
 
     correspondences, _ = build_anchor_correspondences(dumped_scene)
     raw, query_anchors = _perfect_raw_tracks(dumped_scene, correspondences)

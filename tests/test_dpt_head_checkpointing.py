@@ -21,6 +21,8 @@ makes the exact comparison in
 with no test-only switch on the head.
 """
 
+import weakref
+
 import pytest
 import torch
 
@@ -280,3 +282,46 @@ def test_chunking_alone_retains_as_much_as_the_unchunked_head():
         atol=0.02 * single_shot,
         rtol=0,
     )
+
+
+def test_a_held_confidence_output_keeps_the_checkpointed_inputs_through_backward():
+    """Why train_step drops conf_track_multi before backwarding at confidence weight 0.
+
+    Confidence is split off the same final conv as the points, inside every
+    checkpointed chunk, so its nodes hold handles into the chunks' checkpoint
+    frames, and each frame holds the head's whole input list for its
+    recomputation -- in the trainer, the four motion-decoder outputs, about
+    1.07 GiB fp32 at the 48-observation window. A backward that reaches only
+    the points never runs those nodes, so while anything holds the confidence
+    output, all four inputs outlive the head's backward; dropped first, they go
+    with it. Counted when the gradient reaches the inputs' producer, in the
+    trainer's modes (train(), frames_chunk_size 1), on inputs that, like the
+    decoder's outputs, only the graph and the frames hold.
+    """
+
+    head = _build_head()
+    head.train()
+    sources, images = _build_inputs()
+    sources = [tensor.requires_grad_(True) for tensor in sources]
+    alive = {}
+    for held in (True, False):
+        tokens = [tensor * 1.0 for tensor in sources]
+        references = [weakref.ref(tensor) for tensor in tokens]
+        outputs = list(
+            head(tokens, images=images, patch_start_idx=PATCH_START_IDX, frames_chunk_size=1)
+        )
+        del tokens
+        if not held:
+            outputs.pop()
+        counts = []
+        hook = sources[0].register_hook(
+            lambda grad, references=references, counts=counts: counts.append(
+                sum(reference() is not None for reference in references)
+            )
+        )
+        outputs[0].square().mean().backward()
+        hook.remove()
+        alive[held] = counts
+        del outputs
+
+    assert alive == {True: [4], False: [0]}

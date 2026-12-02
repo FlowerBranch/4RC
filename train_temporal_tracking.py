@@ -111,6 +111,7 @@ from arc.training.runtime import (
     cut_features,
     encode_views,
     gradient_norm,
+    learning_rates_in_effect,
     move_views_to_cuda,
     tracking_only,
     weighted_anchor_total,
@@ -278,11 +279,12 @@ class StepOutcome:
     # be read on its own.
     confidence_alpha: float | None = None
     # Samples the confidence term dropped as non-finite, by cause, summed over the
-    # step's anchors. Non-fatal by design -- `expp1` is 1+exp(x) and overflows in
-    # BF16, which is a property of the released head -- but it is also the only
-    # thing that says the per-anchor confidence shares have stopped matching the
-    # mask the loss reduced over, since those shares cannot see either
-    # prediction-finiteness or confidence-finiteness. None when the term is off.
+    # step's anchors. Non-fatal by design -- `expp1` is 1+exp(x), which overflows
+    # to inf in the head's float32 above a logit of about 88.7, a property of the
+    # released head -- but it is also the only thing that says the per-anchor
+    # confidence shares have stopped matching the mask the loss reduced over,
+    # since those shares cannot see either prediction-finiteness or
+    # confidence-finiteness. None when the term is off.
     # Under --refine_iters K > 1 this is the FINAL pass's count, like every
     # other reported figure: every pass backwards the term, but drops on passes
     # 0..K-2 are not reported anywhere. At K=1 the only pass is the final one.
@@ -1125,12 +1127,22 @@ def train_step(
                     # FINAL pass, so the reported channel is the one the eval
                     # bundles carry; at K=1 that is pass 0, as today.
                     stats = confidence_stats(raw)
+                # Rebound rather than filtered for the call alone, and after the
+                # stats above have read the channel. At --confidence_weight 0
+                # nothing backwards conf_track_multi, and while the dict held it,
+                # its never-run graph kept the track head's per-row checkpoints
+                # alive -- with the four motion-decoder outputs they recompute
+                # from, about 1.07 GiB fp32 at the 48-observation window --
+                # through this pass's backward (into the encoder's too, on a
+                # step without a cut). Rebinding drops the old dict, the
+                # channel's last holder, so that graph goes before the backward
+                # allocates. At a nonzero weight the loss reads the channel, so
+                # its backward runs that graph and frees the checkpoints; `del
+                # raw` below frees the tensor. Sync needs only track_multi,
+                # which survives either way.
+                raw = tracking_only(raw, keep_confidence=confidence_weight > 0)
                 result = sparse_tracking_loss(
-                    # The loss gets conf_track_multi only when the confidence term
-                    # reads it; `raw` still holds the tensor until this pass's
-                    # `del raw` after its backward, at any weight. Sync needs only
-                    # track_multi, which survives either way.
-                    tracking_only(raw, keep_confidence=confidence_weight > 0),
+                    raw,
                     scene,
                     per_anchor_correspondences[anchor_index],
                     alignment,
@@ -1500,9 +1512,12 @@ def evaluate_held_out(
     # pooled statistics: a median does not pool from per-scene medians.
     scene_anchor_errors: list[dict] = []
     skipped: list[dict] = []
-    # Summed over the step's written bundles. `expp1` is 1+exp(x) and overflows to
-    # inf in BF16, and a non-finite confidence is reported occluded -- so this is
-    # what separates "the model called these occluded" from "the channel overflowed".
+    # Non-finite confidences in the seated anchors' rows of every bundle this eval
+    # writes; an extra anchor's rows (--eval_query_anchors) are not counted.
+    # `expp1` is 1+exp(x), which overflows to inf in the head's float32 above a
+    # logit of about 88.7. Where a bundle has a finite tau, its `occ` calls an
+    # infinite confidence visible and a NaN occluded, so this says how many of
+    # the seated rows' calls came from a non-finite value.
     confidence_nonfinite = 0
     # The extra anchors' slots, parsed once; the spec was validated against the
     # window before the run began.
@@ -3029,9 +3044,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "trained depth or camera injection. The other groups default from "
             "it: --embedding_lr to it, --encoder_lr to 0.1 x it, --geometry_lr to "
             "the encoder blocks' rate. AdamW without weight decay; the warmup and "
-            "cosine schedule scales every group's rate by the same factor. A "
-            "--resume keeps the checkpoint's base rates, and only warns when this "
-            "or another rate flag changed them (default: %(default)s)"
+            "cosine schedule scales every group's rate by the same factor. Must "
+            "be finite and positive. A --resume keeps the checkpoint's base "
+            "rates, and only warns when this or another rate flag changed them; "
+            "run_summary.json records the base rates the run trained under "
+            "(default: %(default)s)"
         ),
     )
     training.add_argument(
@@ -3074,7 +3091,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Default 0.1 x --lr; low because the geometry heads read these "
             "features, pretrained against them and frozen under every preset "
-            "but the geometry one"
+            "but the geometry one. Must be finite and positive"
         ),
     )
     training.add_argument(
@@ -3087,7 +3104,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "temporal_tracking_global_attention_geometry, the one preset that "
             "trains them; refused under any other. Default: the encoder blocks' "
             "rate (--encoder_lr, else 0.1 x --lr), since they are pretrained "
-            "weights, not fresh capacity"
+            "weights, not fresh capacity. Must be finite and positive"
         ),
     )
     training.add_argument(
@@ -3104,6 +3121,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Largest total gradient norm, over every trainable parameter at "
             "once, applied once per optimizer step to the gradient averaged over "
             "the --grad_accum window (and across ranks under WORLD_SIZE > 1). "
+            "Must be finite and positive. "
             "history.jsonl records the norm before clipping as "
             "gradient_norms.clipped_total (default: %(default)s)"
         ),
@@ -3115,8 +3133,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Huber knee in metres: quadratic below, linear above. The one knee of "
             "the position term, of the sync, velocity, point and confidence "
-            "terms, and of the held-out losses. Recorded in run_summary.json but "
-            "not compared on --resume (default: %(default)s)"
+            "terms, and of the held-out losses. A --resume that changes it is "
+            "refused; a checkpoint written before the knee was stored resumes "
+            "with a warning instead, since any value could have trained it "
+            "(default: %(default)s)"
         ),
     )
     training.add_argument(
@@ -3308,17 +3328,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "'equal weight'. Start small and read loss_breakdown in history.jsonl. "
             "The forward computes conf_track_multi at any weight -- one fp32 value "
             "per output row and pixel, about 35 MiB at the committed "
-            "48-observation window, fewer rows under --merge_synchronized_slots "
-            "-- and the step holds it until each head pass's backward has "
-            "returned. At weight 0 nothing backwards it, so that hold also keeps "
-            "the track head's per-row checkpoints alive, with the four "
-            "motion-decoder outputs they recompute from (about 1.07 GiB fp32 at "
-            "that window) and one recomputed confidence map per row, through the "
-            "decoder's backward (and, on a step without a cut, the encoder's). A "
-            "nonzero weight frees both with the head's backward and adds only "
-            "the term's sparse tensors and, during that backward, dense "
-            "gradients about twice conf_track_multi's size, so the term is no "
-            "memory risk."
+            "48-observation window, fewer rows under --merge_synchronized_slots. "
+            "At weight 0 nothing backwards it, so each head pass drops it before "
+            "its backward: held, its graph would keep the track head's per-row "
+            "checkpoints alive, with the four motion-decoder outputs they "
+            "recompute from (about 1.07 GiB fp32 at that window), through the "
+            "rest of that pass's backward -- the decoder's and, on a step "
+            "without a cut (one anchor, --refine_iters 1, --point_weight 0), "
+            "the encoder's. A nonzero weight keeps it until that pass's backward "
+            "has returned; the backward runs its graph, which frees the "
+            "checkpoints with the head's part, and the term adds only its "
+            "sparse tensors and, during that backward, dense gradients about "
+            "twice conf_track_multi's size, so it is no memory risk."
         ),
     )
     training.add_argument(
@@ -3337,6 +3358,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     training.add_argument(
         "--freeze_mode",
+        # The presets Arc.set_freeze accepts besides 'none', which this trainer
+        # cannot run, and the same three its trainable-set table keys. A typo,
+        # or 'none', dies here instead of after the checkpoint load.
+        choices=Arc.TEMPORAL_FREEZE_MODES,
         default="temporal_tracking_global_attention",
         help=(
             "Which parameters train: temporal_tracking (the time table, motion "
@@ -3901,6 +3926,17 @@ def _validate_args(args: argparse.Namespace) -> None:
         or args.time_embedding_init_scale <= 0
     ):
         raise ValueError("--time_embedding_init_scale must be finite and positive")
+    # The decoder group's rate, and the one every other group defaults from.
+    # AdamW checks only its own default rate, never a group's, so 0 would train
+    # nothing and a negative rate would ascend, with no guard raising: they judge
+    # the gradient, never the step taken with it.
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        raise ValueError("--lr must be finite and positive")
+    # clip_grad_norm_ multiplies every gradient by min(1, grad_clip / norm): 0
+    # zeroes each one, a negative threshold flips its sign, and NaN makes it
+    # NaN -- all after the finite-gradient guard has passed it.
+    if not math.isfinite(args.grad_clip) or args.grad_clip <= 0:
+        raise ValueError("--grad_clip must be finite and positive")
     # The rate the re-seeded table trains under. A zero or non-finite rate leaves
     # it at its init or destroys it, and either way reproduces the structurally
     # zero readout the init exists to prevent -- by a different route, and with
@@ -5101,7 +5137,8 @@ def run_training(
                         f"(target={dropped['target_nonfinite']}, "
                         f"prediction={dropped['prediction_nonfinite']}, "
                         f"confidence={dropped['confidence_nonfinite']}). `expp1` is "
-                        "1+exp(x) and overflows in BF16, so the confidence figures "
+                        "1+exp(x) and overflows to inf above a float32 logit of "
+                        "about 88.7, so the confidence figures "
                         "from here on describe a subset -- and the per-anchor "
                         "confidence shares, which cannot see finiteness, no longer "
                         "match the mask the loss reduced over. Warned once; every "
@@ -5369,6 +5406,10 @@ def run_training(
         "evaluations": evaluations,
         # The run-wide peak: above one rank the largest any rank's GPU reached.
         "peak_gpu_memory_bytes": totals["peak_bytes"],
+        # The base rate of each optimizer group the run trained under: on a
+        # --resume the checkpoint's, which win over the flags. main names them
+        # for run_summary.json.
+        "base_learning_rates": list(base_learning_rates),
     }
     # How many times the replicas were compared and matched -- every mismatch
     # raises -- above one rank only.
@@ -5524,6 +5565,10 @@ def _checkpoint_settings(args) -> dict:
         # ties a positive weight to that preset, and the freeze mode itself is
         # refused by the patch loader against the payload's top-level field.
         "point_weight": float(args.point_weight),
+        # The knee of the position term and of every term built on it, refused
+        # like a loss weight: a changed knee is a changed objective. Coerced like
+        # the weights above for the weights_only round trip.
+        "huber_delta_m": float(args.huber_delta_m),
         # Which head geometry the run trains: per-slot fields penalised into
         # agreement, or one merged field per time index. Refused like
         # grad_accum -- changing it mid-run continues the step counter over a
@@ -5646,6 +5691,11 @@ def _write_checkpoint(
 # what every step's position term is computed against -- the model's own query
 # anchor or a ground-truth one -- so a segment that switched it would report
 # one curve over two objectives while `loss` kept its name.
+# huber_delta_m is refused on that ground as well: it is the knee of the
+# position term and of the sync, velocity, point and confidence terms built on
+# it, and the reported `loss` is itself a Huber value at that knee, so a
+# segment that changed it would show a step in the curve that reads as
+# training rather than as a flag change.
 # world_size is refused on the stream ground: each rank trains every
 # world_size-th plan of a world_size-fold draw, so a segment on a different
 # count would re-shard the stream -- and average a different number of draws
@@ -5672,10 +5722,11 @@ def _write_checkpoint(
 # the only thing left tying the restored table to the run that trained it.
 #
 # An absent refused key is NOT automatically fatal any more: see
-# _RESUME_SETTINGS_ABSENT_DEFAULTS below. The tier was written when the only
-# checkpoints lacking the newest key were disposable smokes; live runs now resume
-# across eight-plus segments, so a key added mid-project must say what its own
-# absence meant or it strands them.
+# _RESUME_SETTINGS_ABSENT_DEFAULTS and _RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT
+# below. The tier was written when the only checkpoints lacking the newest key
+# were disposable smokes; live runs now resume across eight-plus segments, so a
+# key added mid-project must say what its own absence meant, or be listed as
+# meaning nothing, or it strands them.
 #
 # resolved_confidence_alpha is stored but in NEITHER tier. It is derived state,
 # not a flag: an 'auto' run's request is None while its checkpoint carries a
@@ -5699,6 +5750,7 @@ _RESUME_SETTINGS_REFUSED = (
     "sync_weight",
     "velocity_weight",
     "point_weight",
+    "huber_delta_m",
     "merge_synchronized_slots",
     "depth_input",
     "camera_input",
@@ -5732,10 +5784,14 @@ _RESUME_SETTINGS_WARNED = (
 # changed weight is.
 #
 # Deliberately NOT a blanket tolerance, which would gut the tier. A key stays
-# strictly refused when absent unless it is listed here, and the ones that are
+# strictly refused when absent unless it is listed here or in
+# _RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT below, and the ones that are
 # not listed are the ones whose absence is genuinely ambiguous: val_cameras and
 # the time-embedding pair each had a reachable non-default value before they were
-# recorded, so nothing can say which one an old checkpoint used. val_seq_len IS
+# recorded, so nothing can say which one an old checkpoint used. A key stored
+# only after live runs began, whose absence is just as ambiguous, cannot be
+# refused that way without stranding those runs; it goes in
+# _RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT below instead. val_seq_len IS
 # listed even though the window was unclamped before the flag: an unclamped
 # window wider than the clip died in the held-out preflight before step 0, so
 # the only checkpoints that exist are from windows the clamp reproduces exactly.
@@ -5810,6 +5866,16 @@ _RESUME_SETTINGS_ABSENT_DEFAULTS = {
     "scene_sampler": None,
 }
 
+# Refused keys whose ABSENCE is ambiguous yet must not refuse the resume: keys
+# first stored after live runs had begun resuming across segments, whose flag
+# could already take any value before the checkpoint recorded it. Nothing says
+# which value such a checkpoint trained under, and refusing it would strand
+# every run written before the key was stored, so it resumes unverified, with a
+# warning that names the value this invocation brings. A checkpoint that does
+# store the key is compared like any other refused key. huber_delta_m is the
+# one: before it was stored, only run_summary.json recorded --huber_delta_m.
+_RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT = ("huber_delta_m",)
+
 
 def check_resume_settings(stored: dict, args) -> None:
     """Compare a checkpoint's stored settings against this invocation's flags.
@@ -5821,13 +5887,23 @@ def check_resume_settings(stored: dict, args) -> None:
     different anchor spec -- or budget, or stride -- with nothing raising
     anywhere.  Where absence *does* resolve to exactly one value, that value is
     compared like any stored one, so nothing is tolerated; see the mapping's own
-    comment for why the two cases are not the same.  Warned-tier keys stay
+    comment for why the two cases are not the same.  The one exception is a key
+    in ``_RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT``: absent, it is not compared,
+    and is warned about once every refused key has passed, because refusing it
+    would strand every run from before it was stored.  Warned-tier keys stay
     tolerant when absent: they only reshape the remaining schedule.
     """
 
     current = _checkpoint_settings(args)
+    unverified = []
     for key in _RESUME_SETTINGS_REFUSED:
         if key not in stored:
+            if key in _RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT:
+                # Warned once every refused key has passed, like the warned
+                # tier: a resume a later key refuses must not first say the
+                # value will be stored from this segment on.
+                unverified.append(key)
+                continue
             if key not in _RESUME_SETTINGS_ABSENT_DEFAULTS:
                 raise RuntimeError(
                     f"--resume checkpoint carries no stored {key!r}, and its "
@@ -5856,6 +5932,13 @@ def check_resume_settings(stored: dict, args) -> None:
                 "and report it as one run; restore the flag, or start a fresh "
                 "run without --resume"
             )
+    for key in unverified:
+        print(
+            f"WARNING --resume checkpoint predates the stored {key!r}, so this "
+            f"invocation's {key}={current[key]!r} cannot be checked against the "
+            "value the run trained under; it is stored from this segment on",
+            file=sys.stderr,
+        )
     for key in _RESUME_SETTINGS_WARNED:
         if key in stored and stored[key] != current[key]:
             print(
@@ -6426,7 +6509,12 @@ def main() -> None:
         "evaluations": result["evaluations"],
         "trainable_tensor_count": report["tensor_count"],
         "trainable_parameter_count": report["parameter_count"],
-        "learning_rates": learning_rates,
+        # The base rates the run trained under, named as build_optimizer names
+        # them: on a --resume the checkpoint's, not the flags' that main printed
+        # at startup before the resume replaced them.
+        "learning_rates": learning_rates_in_effect(
+            learning_rates, result["base_learning_rates"]
+        ),
         # In the run's own artifacts because it mirrors a value from another
         # repo's config: when the two curves are compared, the depth clip each
         # was trained under should be readable from the run rather than inferred

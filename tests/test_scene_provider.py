@@ -575,7 +575,7 @@ def test_the_stored_occlusion_is_exactly_recomputable_from_the_stored_confidence
     assert not occ[0, 1] and occ[1, 0]
 
 
-def test_a_non_finite_confidence_reads_as_occluded_rather_than_visible(tmp_path):
+def test_a_nan_confidence_reads_as_occluded_and_an_infinite_one_as_visible(tmp_path):
     """numpy sends `nan < tau` to False, so `occ = conf < tau` would call a NaN visible.
 
     A reader that follows the schema inverts `occ` into visibility, and the trainer's

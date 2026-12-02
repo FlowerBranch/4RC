@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import json
+import re
 import signal
 import sys
 from dataclasses import dataclass
@@ -524,13 +525,48 @@ def test_a_resume_that_extends_the_run_warns_and_continues(tmp_path, capsys):
     assert [r.step for r in second] == [4, 5]
 
 
+def test_a_resume_reports_the_checkpoints_rates_it_trained_under(tmp_path, capsys):
+    """A changed rate flag does not take effect on a resume: the checkpoint's
+    base rates win, with a warning. So the rates the run reports -- which main
+    names into run_summary.json, where it used to write the flags' -- must be
+    the checkpoint's, and every resumed step must have run at them."""
+
+    train_cli._STOP_REQUESTED.clear()
+    _, first = _run(tmp_path / "a", _loop_args(tmp_path, num_steps=4), [])
+    assert first["base_learning_rates"] == [1e-3]
+
+    model = _toy_model()
+    steps: list[_Recorded] = []
+    second = train_cli.run_training(
+        model=model,
+        optimizer=torch.optim.AdamW([{"params": list(model.parameters()), "lr": 5e-4}]),
+        scaler=torch.amp.GradScaler("cuda", enabled=False),
+        plans=_plans(4),
+        args=_loop_args(
+            tmp_path, num_steps=6, resume=str(tmp_path / "a" / "train_state.pt")
+        ),
+        scene_provider=lambda plan: SimpleNamespace(name=plan.seq_name),
+        step_fn=_recording_step(steps),
+        output_dir=tmp_path / "b",
+    )
+
+    assert second["base_learning_rates"] == [1e-3]
+    assert "the flag change has NOT taken effect" in capsys.readouterr().err
+    assert [record.step for record in steps] == [4, 5]
+    for record in steps:
+        assert record.lr == pytest.approx(
+            1e-3 * warmup_cosine_scale(record.step, warmup_steps=2, total_steps=6)
+        )
+
+
 def test_a_checkpoint_without_stored_settings_is_refused(tmp_path):
     """A refused-tier key absent from the checkpoint refuses the resume.
 
     The tolerance this replaces let a pre-field checkpoint resume under a
-    different anchor spec -- or budget, or stride -- unchecked. The only
-    checkpoints predating the newest key are disposable short smokes, so
-    refusing loses nothing worth resuming.
+    different anchor spec -- or budget, or stride -- unchecked. A key whose
+    absence resolves to one value (_RESUME_SETTINGS_ABSENT_DEFAULTS) or names
+    none (_RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT) is the exception, tested
+    with its flag; every other absent key refuses, naming it.
     """
 
     with pytest.raises(RuntimeError, match="carries no stored"):
@@ -631,6 +667,49 @@ def test_a_resume_that_changes_the_held_out_cameras_is_refused(tmp_path):
 
     # The same window continues.
     train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+
+
+def test_a_resume_that_changes_the_huber_knee_is_refused(tmp_path, capsys):
+    """The knee of every loss term and of the reported `loss` itself: a segment
+    that changed it would descend another objective while its curve showed a
+    step that reads as training. A matching knee continues silently."""
+
+    stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
+    assert stored["huber_delta_m"] == 0.05
+    for changed in (0.1, 0.025):
+        with pytest.raises(RuntimeError, match=re.escape("carries huber_delta_m=0.05")):
+            train_cli.check_resume_settings(
+                stored, _loop_args(tmp_path, huber_delta_m=changed)
+            )
+    train_cli.check_resume_settings(stored, _loop_args(tmp_path))
+    assert capsys.readouterr().err == ""
+
+
+def test_a_checkpoint_predating_the_stored_knee_resumes_with_a_warning(tmp_path, capsys):
+    """Before the checkpoint stored it, --huber_delta_m could take any value,
+    so its absence names no knee, and refusing it would strand every live run
+    at its next requeue. It resumes at whatever knee this invocation passes --
+    a non-default one too -- and says the comparison could not run."""
+
+    stored = train_cli._checkpoint_settings(_loop_args(tmp_path))
+    del stored["huber_delta_m"]
+    for knee in (0.05, 0.1):
+        train_cli.check_resume_settings(stored, _loop_args(tmp_path, huber_delta_m=knee))
+        warning = capsys.readouterr().err
+        assert "predates the stored 'huber_delta_m'" in warning
+        assert f"huber_delta_m={knee!r}" in warning
+
+    # A key after it in the refused tier still refuses, and the warning, which
+    # promises a write, is not printed first.
+    with pytest.raises(RuntimeError, match="carries precision="):
+        train_cli.check_resume_settings(
+            stored, _loop_args(tmp_path, precision="bf16-mixed")
+        )
+    assert capsys.readouterr().err == ""
+
+    assert "huber_delta_m" in train_cli._RESUME_SETTINGS_REFUSED
+    assert "huber_delta_m" not in train_cli._RESUME_SETTINGS_ABSENT_DEFAULTS
+    assert train_cli._RESUME_SETTINGS_UNVERIFIABLE_WHEN_ABSENT == ("huber_delta_m",)
 
 
 # ------------------------------------------------- time-index embedding seed ---
@@ -855,6 +934,36 @@ def test_main_seeds_the_table_between_the_freeze_and_the_optimizer():
     # embedding into its own --embedding_lr group.
     assert [found[name][0] for name in ordered] == sorted(
         found[name][0] for name in ordered
+    )
+
+
+def test_main_records_the_rates_the_run_trained_under():
+    """run_summary.json's learning_rates are the base rates run_training
+    trained under -- the checkpoint's on a resume -- named as build_optimizer
+    names them, not the flags' rates main printed before the resume replaced
+    them. Inspected rather than executed, like the seeding test above: main()
+    cannot run without a GPU. The two halves it joins are tested executed:
+    run_training's result in the resume test, the naming in test_runtime."""
+
+    main_def = next(
+        node
+        for node in ast.walk(ast.parse(Path(train_cli.__file__).read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    (summary,) = [
+        node.value
+        for node in ast.walk(main_def)
+        if isinstance(node, ast.Assign)
+        and any(getattr(target, "id", None) == "summary" for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
+    entries = {
+        key.value: value
+        for key, value in zip(summary.keys, summary.values)
+        if isinstance(key, ast.Constant)
+    }
+    assert ast.unparse(entries["learning_rates"]) == (
+        "learning_rates_in_effect(learning_rates, result['base_learning_rates'])"
     )
 
 
@@ -1095,6 +1204,51 @@ def test_the_validator_rejects_an_unusable_init_scale_or_rate(tmp_path):
     train_cli._validate_args(
         _validator_args(tmp_path, embedding_lr=2e-5, encoder_lr=3e-6)
     )
+
+
+@pytest.mark.parametrize("flag", ["lr", "grad_clip"])
+@pytest.mark.parametrize("bad", [0.0, -1e-5, float("nan"), float("inf")])
+def test_the_validator_rejects_an_unusable_rate_or_clip(tmp_path, flag, bad):
+    """AdamW checks only its own default rate, never a group's, and
+    clip_grad_norm_ takes any threshold: at 0 a run trains nothing, below 0 it
+    ascends (the clip flips every gradient's sign), and NaN passes the
+    finite-gradient guard before it poisons the step. inf would silently mean
+    "no clip"; the flag says "largest norm", so it is refused with the rest."""
+
+    with pytest.raises(ValueError, match=re.escape(f"--{flag} must be finite and positive")):
+        train_cli._validate_args(_validator_args(tmp_path, **{flag: bad}))
+    train_cli._validate_args(_validator_args(tmp_path, **{flag: 0.5}))
+
+
+@pytest.mark.parametrize(
+    "mode", ["none", "temporal_tracking_late_global", "temporal_tracking_global"]
+)
+def test_the_parser_refuses_a_freeze_mode_the_trainer_cannot_run(mode, capsys):
+    """Without choices, a typo passed parsing and died only after the
+    1.5B-parameter checkpoint had loaded -- at set_freeze, or for 'none', which
+    set_freeze accepts, at the trainable-set lookup. The retired late-global
+    mode is refused the same way."""
+
+    with pytest.raises(SystemExit):
+        train_cli.build_arg_parser().parse_args(
+            ["--manifest", "m.jsonl", "--freeze_mode", mode]
+        )
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_the_freeze_mode_choices_are_the_presets_with_a_trainable_set():
+    """One list, read rather than copied: the presets Arc.set_freeze names,
+    which are exactly the ones whose trainable set the trainer asserts."""
+
+    from arc.training.runtime import EXPECTED_TRAINABLE_SETS
+
+    parser = train_cli.build_arg_parser()
+    (action,) = [action for action in parser._actions if action.dest == "freeze_mode"]
+    assert action.choices is Arc.TEMPORAL_FREEZE_MODES
+    assert set(action.choices) == set(EXPECTED_TRAINABLE_SETS)
+    for mode in action.choices:
+        args = parser.parse_args(["--manifest", "m.jsonl", "--freeze_mode", mode])
+        assert args.freeze_mode == mode
 
 
 def _stub_scene(name, *, times=(0, 2), geometry=False):
@@ -1720,6 +1874,77 @@ def test_the_real_held_out_eval_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     assert written["confidence_tau"] == pytest.approx(_EVAL_TAU)
     assert written["confidence_nonfinite"] == 0
     assert written["per_scene"][0]["predicted_occluded_fraction"] is not None
+
+
+def test_metrics_json_carries_exactly_its_keys_in_order(tmp_path, monkeypatch):
+    """The written file's keys, pinned as a list. The eval-anchor aliases'
+    booleans were deleted from it after fcea21c, and a mutant that wrote one
+    back passed the whole suite: no test read the file's keys as a set. Order
+    too, which evaluate_held_out keeps on purpose ("after per_scene so every
+    key above keeps its position"). A --val_scenes_file eval without
+    --eval_query_anchors, writing bundles at an operating point."""
+
+    scene = _cpu_eval_scene(monkeypatch)
+    height, width = scene.views[0]["img"].shape[-2:]
+    model = _FakeArc(scene.num_observations, height, width)
+    train_cli.evaluate_held_out(
+        model=model,
+        plans=[plan_record(_record(seq_name="0000"), budget=48, stride=2)],
+        scene_provider=lambda _plan: scene,
+        precision="32",
+        huber_delta_m=0.05,
+        step=7,
+        output_dir=tmp_path / "out",
+        query_anchors=["0:0"],
+        confidence_alpha=_EVAL_ALPHA,
+        query_anchor_source="predicted",
+    )
+
+    written = json.loads(
+        (tmp_path / "out" / "eval" / "step-7" / "metrics.json").read_text()
+    )
+    assert list(written) == [
+        "step",
+        "query_anchors",
+        "scenes",
+        "position_loss",
+        "iteration_position_losses",
+        "metric_error_m",
+        "position_loss_shuffled",
+        "velocity_error_m",
+        "velocity_error_shuffled_m",
+        "confidence_alpha",
+        "confidence_tau",
+        "confidence_nonfinite",
+        "skipped_scenes",
+        "per_scene",
+        "anchor_error_m",
+        "anchor_error_m_by_camera",
+        "base_ratio",
+        "base_ratio_by_camera",
+        "alignment_scale_over_baseline_scale",
+        "relative_rotation_deg",
+        "relative_center_error_m",
+        "query_anchor_source",
+        "eval_query_anchor_source",
+        "eval_query_anchors",
+        "eval_benchmark",
+    ]
+    assert list(written["per_scene"][0]) == [
+        "scene",
+        "position_loss",
+        "metric_error_m",
+        "sample_count",
+        "alignment_scale",
+        "confidence",
+        "velocity_consistency",
+        "iteration_position_losses",
+        "position_loss_shuffled",
+        "velocity_consistency_shuffled",
+        "predicted_occluded_fraction",
+        "drift",
+        "anchor_error_m",
+    ]
 
 
 def test_the_merged_eval_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
@@ -4873,8 +5098,9 @@ def test_dropped_confidence_samples_are_warned_once_and_totalled(tmp_path, capsy
 
     ``anchor_confidence_counts`` cannot see prediction- or confidence-finiteness,
     so it is exact only while nothing goes non-finite -- and `expp1` is 1+exp(x),
-    which overflows in BF16. Warned once rather than per step: at 20k steps a
-    per-step warning buries the first occurrence, which is the one worth reading.
+    which overflows above a float32 logit of about 88.7. Warned once rather than
+    per step: at 20k steps a per-step warning buries the first occurrence, which
+    is the one worth reading.
     """
 
     train_cli._STOP_REQUESTED.clear()
@@ -5027,6 +5253,9 @@ def _validator_args(tmp_path, **overrides):
         "max_records": None,
         "val_scenes_file": None,
         "val_data_root": None,
+        # The decoder group's rate, which main's build_optimizer reads rather
+        # than the loop; the parser's default.
+        "lr": 1e-5,
         # Optional rates: None means "follow --lr", which is what the parser
         # defaults to and the only value that skips the finite/positive check.
         "embedding_lr": None,

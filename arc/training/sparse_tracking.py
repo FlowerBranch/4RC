@@ -2172,10 +2172,10 @@ def sparse_tracking_loss(
         if not confidence_mask.any():
             raise ValueError("No finite sparse samples for the track confidence loss")
         # Dropping a non-finite sample is the right call -- `expp1` is 1+exp(x), which
-        # overflows to inf in BF16 for a large enough logit, and that is a property of
-        # the released head rather than a fault in the run. Dropping it *silently* is
-        # not: a model quietly losing most of its confidence samples would otherwise
-        # look identical to a healthy one. Count it, by cause.
+        # overflows to inf in the head's float32 above a logit of about 88.7, and that
+        # is a property of the released head rather than a fault in the run. Dropping
+        # it *silently* is not: a model quietly losing most of its confidence samples
+        # would otherwise look identical to a healthy one. Count it, by cause.
         confidence_dropped = _count_dropped(
             confidence_mask,
             target_finite=target_finite,
